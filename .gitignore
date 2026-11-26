@@ -1,0 +1,20 @@
+# Rust build output
+/target
+
+# Local notes and benchmark data, not part of the repository
+/docs/
+/bench/
+
+# Profiling output
+perf.data
+perf.data.old
+*.profraw
+*.profdata
+flamegraph*.svg
+
+# Python tooling
+__pycache__/
+/.venv/
+
+# macOS
+.DS_Store
