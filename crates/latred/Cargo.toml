@@ -1,0 +1,23 @@
+[package]
+name = "latred"
+description = "Fast lattice basis reduction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["lattice", "lll", "lattice-reduction", "cryptanalysis"]
+categories = ["mathematics", "cryptography"]
+# Not published until the first release is approved.
+publish = false
+
+[dependencies]
+num-bigint.workspace = true
+num-integer.workspace = true
+num-traits.workspace = true
+rayon.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

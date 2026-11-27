@@ -1,0 +1,193 @@
+//! Gram–Schmidt data of a basis through the R-factor of a QR decomposition.
+//!
+//! For basis rows **b**<sub>1</sub>, …, **b**<sub>n</sub>, the R-factor is the upper-triangular
+//! n × n matrix with R<sub>ii</sub> = ‖**b**<sub>i</sub><sup>\*</sup>‖ and
+//! R<sub>ij</sub> = ⟨**b**<sub>j</sub>, **b**<sub>i</sub><sup>\*</sup>⟩ / ‖**b**<sub>i</sub><sup>\*</sup>‖
+//! for i < j, so that μ<sub>ji</sub> = R<sub>ij</sub> / R<sub>ii</sub>. It is computed with
+//! Householder reflections, in double precision ([`f64`]) or in double-double precision
+//! ([`Dd`]).
+
+use std::ops::{Add, Div, Mul, Neg, Sub};
+
+use rayon::prelude::*;
+
+use crate::dd::Dd;
+use crate::{Error, IntMatrix, Result};
+
+/// The real number types the R-factor can be computed in.
+pub trait Real:
+    Copy
+    + Send
+    + Sync
+    + PartialOrd
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + Neg<Output = Self>
+{
+    /// Zero.
+    fn zero() -> Self;
+    /// The integer `x`, exactly where the type allows it.
+    fn from_i64(x: i64) -> Self;
+    /// The square root.
+    fn sqrt(self) -> Self;
+    /// The nearest double.
+    fn to_f64(self) -> f64;
+    /// Whether the value is finite.
+    fn is_finite(self) -> bool;
+    /// The unit roundoff of the type.
+    fn epsilon() -> f64;
+}
+
+impl Real for f64 {
+    fn zero() -> Self {
+        0.0
+    }
+    fn from_i64(x: i64) -> Self {
+        x as f64
+    }
+    fn sqrt(self) -> Self {
+        f64::sqrt(self)
+    }
+    fn to_f64(self) -> f64 {
+        self
+    }
+    fn is_finite(self) -> bool {
+        f64::is_finite(self)
+    }
+    fn epsilon() -> f64 {
+        f64::EPSILON / 2.0
+    }
+}
+
+impl Real for Dd {
+    fn zero() -> Self {
+        Dd::ZERO
+    }
+    fn from_i64(x: i64) -> Self {
+        Dd::from_i64(x)
+    }
+    fn sqrt(self) -> Self {
+        Dd::sqrt(self)
+    }
+    fn to_f64(self) -> f64 {
+        Dd::to_f64(self)
+    }
+    fn is_finite(self) -> bool {
+        Dd::is_finite(self)
+    }
+    fn epsilon() -> f64 {
+        (-104f64).exp2()
+    }
+}
+
+/// An upper-triangular R-factor with a nonnegative diagonal.
+#[derive(Clone, Debug)]
+pub struct RFactor<T> {
+    n: usize,
+    /// Row-major n × n storage. Entries below the diagonal are zero.
+    data: Vec<T>,
+}
+
+impl<T: Real> RFactor<T> {
+    /// The rank n.
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    /// R<sub>ij</sub>, zero below the diagonal.
+    pub fn get(&self, i: usize, j: usize) -> T {
+        self.data[i * self.n + j]
+    }
+
+    /// R<sub>ii</sub> = ‖**b**<sub>i</sub><sup>\*</sup>‖.
+    pub fn diag(&self, i: usize) -> T {
+        self.data[i * self.n + i]
+    }
+}
+
+/// Work above which the reflections of one column are applied in parallel.
+const PARALLEL_WORK: usize = 1 << 15;
+
+/// The R-factor of the basis whose rows are `b`, computed with Householder reflections in the
+/// precision of `T`.
+///
+/// Fails with [`Error::NotFullRank`] when the rows are linearly dependent at the precision of
+/// `T`: when some ‖**b**<sub>k</sub><sup>\*</sup>‖ is below 16 n ε ‖**b**<sub>k</sub>‖ for the unit
+/// roundoff ε of `T`, which rounding errors cannot be told apart from. Fails with
+/// [`Error::Overflow`] when a value is not finite.
+pub fn r_factor<T: Real>(b: &IntMatrix) -> Result<RFactor<T>> {
+    let (n, d) = (b.nrows(), b.ncols());
+    if n > d {
+        return Err(Error::NotFullRank);
+    }
+    // Row j of `a` holds basis vector j, which is column j of the matrix being decomposed.
+    let mut a: Vec<T> = b.as_slice().iter().map(|&x| T::from_i64(x)).collect();
+    let mut r = vec![T::zero(); n * n];
+    let mut v = vec![T::zero(); d];
+    for k in 0..n {
+        let len = d - k;
+        let x = &a[k * d + k..(k + 1) * d];
+        let mut norm2 = T::zero();
+        for &xi in x {
+            norm2 = norm2 + xi * xi;
+        }
+        let norm = norm2.sqrt();
+        if !norm.is_finite() {
+            return Err(Error::Overflow(
+                "non-finite value in the QR decomposition".into(),
+            ));
+        }
+        let row_norm = b
+            .row(k)
+            .iter()
+            .map(|&x| (x as f64) * (x as f64))
+            .sum::<f64>()
+            .sqrt();
+        if norm.to_f64() <= 16.0 * n as f64 * T::epsilon() * row_norm {
+            return Err(Error::NotFullRank);
+        }
+        // Reflect x onto alpha e_1 with alpha = -sign(x_0) ||x||, the stable choice.
+        let alpha = if x[0] < T::zero() { norm } else { -norm };
+        v[..len].copy_from_slice(x);
+        v[0] = v[0] - alpha;
+        let mut vtv = T::zero();
+        for &vi in &v[..len] {
+            vtv = vtv + vi * vi;
+        }
+        r[k * n + k] = alpha;
+        if vtv.to_f64() != 0.0 && k + 1 < n {
+            let v = &v[..len];
+            let reflect = |row: &mut [T]| {
+                let y = &mut row[k..];
+                let mut w = T::zero();
+                for (&vi, &yi) in v.iter().zip(y.iter()) {
+                    w = w + vi * yi;
+                }
+                let f = (w + w) / vtv;
+                for (yi, &vi) in y.iter_mut().zip(v) {
+                    *yi = *yi - f * vi;
+                }
+            };
+            let rest = &mut a[(k + 1) * d..];
+            if (n - k - 1) * len >= PARALLEL_WORK {
+                rest.par_chunks_mut(d).for_each(reflect);
+            } else {
+                rest.chunks_mut(d).for_each(reflect);
+            }
+        }
+        for j in k + 1..n {
+            r[k * n + j] = a[j * d + k];
+        }
+    }
+    // Make the diagonal nonnegative by flipping the sign of whole rows of R.
+    for i in 0..n {
+        if r[i * n + i] < T::zero() {
+            for j in i..n {
+                r[i * n + j] = -r[i * n + j];
+            }
+        }
+    }
+    Ok(RFactor { n, data: r })
+}

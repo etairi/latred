@@ -15,7 +15,9 @@ attempt at that library.
 
 ## Status
 
-Early development. There is no code yet.
+Early development. The foundations are in place: reading and writing bases in fplll's format, an
+independent verifier of reduction results, quality measures, an exact reference LLL for tests,
+and a benchmark harness. The fast reduction algorithms are not there yet.
 
 ## Credits
 
