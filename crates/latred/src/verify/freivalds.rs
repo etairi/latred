@@ -3,11 +3,17 @@ use num_bigint::BigInt;
 use crate::rng::Rng;
 use crate::{Error, IntMatrix, Result};
 
-/// Whether `output` = `u` · `input`, by `trials` Freivalds tests: for random
-/// **x** ∈ [0, 2<sup>32</sup>)<sup>d</sup>, compare output · **x** with u · (input · **x**) exactly.
+/// Whether $`\mathbf{B}' = \mathbf{U}\mathbf{B}`$ for the `input` $`\mathbf{B}`$, the `output`
+/// $`\mathbf{B}'`$ and `u` $`= \mathbf{U}`$, by `trials` Freivalds tests: for a random
+/// $`\mathbf{x}`$ with entries uniform in $`[0, 2^{32})`$, compare $`\mathbf{B}'\mathbf{x}`$ with
+/// $`\mathbf{U}(\mathbf{B}\mathbf{x})`$ exactly.
 ///
-/// Each trial costs O(n<sup>2</sup> + nd) operations instead of a full product. A wrong product
-/// passes one trial with probability at most 2<sup>−32</sup>.
+/// For $`n \times d`$ bases, each trial costs $`O(n^2 + nd)`$ operations instead of a full
+/// product. If $`\mathbf{B}' \ne \mathbf{U}\mathbf{B}`$, a nonzero row $`\mathbf{m}`$ of
+/// $`\mathbf{B}' - \mathbf{U}\mathbf{B}`$ has $`\langle \mathbf{m}, \mathbf{x} \rangle = 0`$ for at
+/// most one value of one entry of $`\mathbf{x}`$ once the others are fixed, so a wrong product
+/// passes one trial with probability at most $`2^{-32}`$, and $`t`$ trials with probability at
+/// most $`2^{-32t}`$. The probability is over the seed, with the generator taken as uniform.
 pub fn transform_matches(
     input: &IntMatrix,
     output: &IntMatrix,

@@ -47,7 +47,7 @@ pub(crate) fn is_prime(n: u64) -> bool {
     true
 }
 
-/// A uniform random prime in [2<sup>30</sup>, 2<sup>31</sup>).
+/// A uniform random prime in $`[2^{30}, 2^{31})`$.
 pub(crate) fn random_prime(rng: &mut Rng) -> u64 {
     loop {
         let c = (1u64 << 30) + rng.below(1 << 30);
@@ -60,7 +60,8 @@ pub(crate) fn random_prime(rng: &mut Rng) -> u64 {
 /// Work above which the elimination of one column runs in parallel.
 const PARALLEL_WORK: usize = 1 << 14;
 
-/// The determinant of the square matrix `m` modulo the prime `p < 2^31`, by Gaussian elimination.
+/// The determinant of the square matrix `m` modulo the prime $`p < 2^{31}`$, by Gaussian
+/// elimination.
 pub fn det_mod(m: &IntMatrix, p: u64) -> u64 {
     assert_eq!(m.nrows(), m.ncols(), "det_mod needs a square matrix");
     assert!(p < (1 << 31), "det_mod needs p < 2^31");
@@ -117,12 +118,18 @@ pub fn det_mod(m: &IntMatrix, p: u64) -> u64 {
     det
 }
 
-/// `Some(±1)` if det **U** is ±1 modulo `primes` random primes of 31 bits with the same sign for
-/// all, and `None` otherwise.
+/// `Some(s)` if $`\det \mathbf{U} \equiv s \pmod p`$ with the same $`s \in \{1, -1\}`$ for `primes`
+/// random primes $`p`$, drawn independently and uniformly from the primes in
+/// $`[2^{30}, 2^{31})`$, and `None` otherwise.
 ///
-/// A non-unimodular **U** has det **U** ∓ 1 ≠ 0, and a random 31-bit prime divides that integer
-/// with probability at most (lg H / 30) / 5·10<sup>7</sup> for the Hadamard bound H of **U**, so
-/// four primes make a false pass negligible.
+/// Let $`t`$ be the number of primes and $`H = \prod_i \|\mathbf{u}_i\|`$ the Hadamard bound of
+/// the rows of $`\mathbf{U}`$. If $`\det \mathbf{U} \ne \pm 1`$, the integers
+/// $`\det \mathbf{U} \mp 1`$ are nonzero and at most $`H + 1`$ in absolute value, so each has at
+/// most $`k = \lg(H + 1)/30`$ prime factors in $`[2^{30}, 2^{31})`$, which holds 50,697,537
+/// primes. A matrix that is not unimodular therefore passes with probability at most
+/// $`2\,(k / 50{,}697{,}537)^t`$: below $`10^{-18}`$ for $`t = 4`$ and a $`1024 \times 1024`$
+/// matrix with entries below $`2^{32}`$. The probability is over the seed, with the generator
+/// taken as uniform.
 pub fn unimodular_sign(u: &IntMatrix, primes: usize, seed: u64) -> Option<i8> {
     if u.nrows() != u.ncols() {
         return None;

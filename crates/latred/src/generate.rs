@@ -7,11 +7,12 @@
 use crate::rng::Rng;
 use crate::{Error, IntMatrix, Result};
 
-/// A q-ary basis in the layout of `latticegen q n k q q`: the first `n - k` rows are
-/// `[I | A]` with `A` uniform in `[0, q)`, and the last `k` rows are `[0 | q I]`.
+/// A q-ary basis in the layout of `latticegen q n k q q`: the first $`n - k`$ rows are
+/// $`[\mathbf{I}_{n-k} \mid \mathbf{A}]`$ with the entries of $`\mathbf{A}`$ uniform in
+/// $`[0, q)`$, and the last $`k`$ rows are $`[\mathbf{0} \mid q\,\mathbf{I}_k]`$.
 ///
-/// The rows generate the lattice of the `x` in ℤ<sup>n</sup> whose last `k` coordinates are
-/// congruent modulo `q` to `(x_1, ..., x_{n-k}) A`.
+/// The rows generate the lattice of the $`\mathbf{x} \in \mathbb{Z}^n`$ whose last $`k`$
+/// coordinates are congruent modulo $`q`$ to $`(x_1, \dots, x_{n-k})\,\mathbf{A}`$.
 pub fn qary(n: usize, k: usize, q: i64, seed: u64) -> Result<IntMatrix> {
     if k > n {
         return Err(Error::Shape(format!("k = {k} exceeds n = {n}")));
@@ -35,8 +36,8 @@ pub fn qary(n: usize, k: usize, q: i64, seed: u64) -> Result<IntMatrix> {
 }
 
 /// A random unimodular transformation applied to the rows of `b`: `steps` random row operations
-/// `b_i += c b_j` with `1 <= |c| <= max_coeff`, each followed with probability 1/4 by a swap of two
-/// rows, and a final random sign for every row.
+/// $`\mathbf{b}_i \gets \mathbf{b}_i + c\,\mathbf{b}_j`$ with $`1 \le |c| \le`$ `max_coeff`, each
+/// followed with probability 1/4 by a swap of two rows, and a final random sign for every row.
 ///
 /// Returns `(u * b, u)`. Fails with [`Error::Overflow`] when an entry leaves 64 bits.
 pub fn scramble(

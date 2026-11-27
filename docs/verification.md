@@ -1,0 +1,133 @@
+# Verifying reduction results
+
+`latred verify`, and the function `latred::verify::verify` behind it, checks the result of a
+lattice reduction independently of the code that produced it. For an input basis $`\mathbf{B}`$
+and an output basis $`\mathbf{B}'`$, with basis vectors as rows, it answers two questions.
+
+1. Do the two bases generate the same lattice? That is, is $`\mathbf{B}' = \mathbf{U}\mathbf{B}`$
+   for an integer matrix $`\mathbf{U}`$ with $`\det \mathbf{U} = \pm 1`$?
+2. How far does $`\mathbf{B}'`$ satisfy the LLL conditions?
+
+It also reports the quality measures of `latred stats` for $`\mathbf{B}'`$. For a q-ary input
+reduced by fplll:
+
+```sh
+latred gen qary 40 20 1009 --seed 1 > in.lat
+fplll in.lat > out.lat
+latred verify --input in.lat --output out.lat --require lll
+```
+
+```json
+{"lattice":{"det_u":-1,"verified":true,"via":"qary"},"lll":{"exact":true,"lll_reduced":true,"lovasz_index":19,"max_mu":0.5098034992630267,"min_lovasz":1.0010318523512138,"size_reduced":true,"weakly_reduced":true},"ok":true,"quality":{"log2_b1":6.035563562474155,"log2_det":199.57420918212713,"log_potential":4384.455825397273,"n":40,"rhf":1.0182947442725465,"slope":-0.05500647976804243}}
+```
+
+## Same lattice
+
+### With the transformation
+
+When the reduction returns $`\mathbf{U}`$, given with `--transform`, two checks run.
+
+**The product.** Freivalds' test compares $`\mathbf{B}'\mathbf{x}`$ with
+$`\mathbf{U}(\mathbf{B}\mathbf{x})`$ for a random vector $`\mathbf{x}`$ with entries uniform in
+$`[0, 2^{32})`$, exactly, in 128-bit and big-integer arithmetic. For $`n \times d`$ bases, a trial
+costs $`O(n^2 + nd)`$ operations instead of the $`O(n^2 d)`$ of the product. If
+$`\mathbf{B}' \ne \mathbf{U}\mathbf{B}`$, some row $`\mathbf{m}`$ of the difference is nonzero, and
+once the other entries of $`\mathbf{x}`$ are fixed, $`\langle \mathbf{m}, \mathbf{x} \rangle = 0`$
+holds for at most one value of an entry $`x_j`$ with $`m_j \ne 0`$. A wrong product therefore
+passes $`t`$ trials (`--trials`, 3 by default) with probability at most $`2^{-32t}`$.
+
+**Unimodularity.** The determinant of $`\mathbf{U}`$ is computed modulo random primes $`p`$, drawn
+independently and uniformly from the 50,697,537 primes in $`[2^{30}, 2^{31})`$. It must be
+$`1 \bmod p`$ for all of them, or $`-1 \bmod p`$ for all of them. Let $`H = \prod_i \|\mathbf{u}_i\|`$
+be the Hadamard bound of the rows of $`\mathbf{U}`$. If $`\det \mathbf{U} \ne \pm 1`$, the
+integers $`\det \mathbf{U} \mp 1`$ are nonzero and at most $`H + 1`$ in absolute value, so each
+has at most $`k = \lg(H + 1)/30`$ prime factors in that range. Such a matrix passes $`t`$ primes
+(`--primes`, 4 by default) with probability at most
+
+```math
+2 \left( \frac{k}{50{,}697{,}537} \right)^t,
+```
+
+which is below $`10^{-18}`$ for $`t = 4`$ and a $`1024 \times 1024`$ matrix with entries below
+$`2^{32}`$. A unimodular $`\mathbf{U}`$ always passes, and the report gives its determinant.
+
+### Without the transformation
+
+Without $`\mathbf{U}`$, as for the outputs of other tools in the benchmarks, the verifier
+reconstructs $`\mathbf{U}`$ exactly for a q-ary input, as fplll's `latticegen q` writes it. Such a basis has $`k`$
+rows $`q\,\mathbf{e}_j`$, for the q-columns $`j`$, and its other rows are
+$`\mathbf{e}_i + \sum_j a_{ij} \mathbf{e}_j`$ for the identity columns $`i`$, in any order. Its
+lattice is the set of the $`\mathbf{x} \in \mathbb{Z}^n`$ with
+$`x_j \equiv \sum_i x_i a_{ij} \pmod q`$ for every q-column $`j`$. For an output row $`\mathbf{v}`$,
+the row of $`\mathbf{U}`$ has the entry $`v_i`$ at the row of identity column $`i`$ and
+$`(v_j - \sum_i v_i a_{ij})/q`$ at the row of q-column $`j`$. These divisions are exact if and only
+if $`\mathbf{v}`$ lies in the lattice, and then $`\mathbf{U}\mathbf{B} = \mathbf{B}'`$ by
+construction. The unimodularity check above follows.
+
+For other inputs without a transformation, the lattice check reports `"verified": null`.
+
+## LLL conditions
+
+Let $`\mathbf{b}_1^*, \dots, \mathbf{b}_n^*`$ be the Gram–Schmidt vectors of $`\mathbf{B}'`$,
+$`\mu_{ij}`$ its Gram–Schmidt coefficients, and
+
+```math
+L_k = \frac{\mu_{k,k-1}^2 \|\mathbf{b}_{k-1}^*\|^2 + \|\mathbf{b}_k^*\|^2}{\|\mathbf{b}_{k-1}^*\|^2},
+\qquad 2 \le k \le n,
+```
+
+its Lovász ratios. The basis is
+
+- **size-reduced** when $`|\mu_{ij}| \le \eta`$ for all $`i > j`$,
+- **weakly reduced** when $`L_k \ge \delta`$ for all $`k`$, which is Lovász' condition,
+- **$`\delta`$-LLL-reduced** when it is both.
+
+The defaults are $`\delta = 0.99`$ and $`\eta = 0.51`$, as in fplll. A slack $`t`$
+(`--tolerance`, $`10^{-9}`$ by default) absorbs the rounding of floating-point reductions:
+Lovász' condition is accepted down to $`\delta (1 - t)`$ and size reduction up to $`\eta + t`$.
+
+Up to rank 64 (`--exact-up-to`), the conditions are checked exactly, with the integers
+$`d_i`$, the leading principal minors of the Gram matrix, and $`\lambda_{ij} = d_j \mu_{ij}`$.
+Lovász' condition at $`k`$ becomes $`\delta\, d_{k-1}^2 \le d_k d_{k-2} + \lambda_{k,k-1}^2`$, with
+$`d_0 = 1`$, and the thresholds are compared as exact fractions. Above that rank, the conditions
+are evaluated on a Householder QR decomposition in double-double arithmetic, about 106 bits.
+
+The report gives the largest $`|\mu_{ij}|`$ (`max_mu`), the smallest Lovász ratio
+(`min_lovasz`) and its index $`k`$ (`lovasz_index`), and the three verdicts. Some reductions can
+return bases that are weakly reduced without being size-reduced in this sense, such as those that
+use Seysen's reduction [Sey93, KEF21] in place of the classical size reduction. `--require`
+chooses what the exit status asks for:
+
+| `--require` | exit status 0 when |
+|---|---|
+| `lattice` (default) | the lattice check passes |
+| `weak` | the lattice check passes and the output is weakly reduced |
+| `lll` | the lattice check passes and the output is $`\delta`$-LLL-reduced |
+
+Otherwise the exit status is 1, also when the lattice check is unknown. It is 2 on a usage error
+or an input that cannot be processed, such as a malformed file, bases of different shapes or
+linearly dependent rows.
+
+## Limitations
+
+- **The randomized checks have a fixed default seed.** For a given `--seed`, the Freivalds and
+  determinant checks are deterministic. Their error probabilities hold for results that do not
+  depend on the seed, which covers bugs in a reduction, but not a basis crafted with knowledge of
+  the seed. Another seed gives independent checks.
+- **Above the exact rank, the LLL check is not a proof.** A basis within the rounding errors of
+  the double-double computation of a threshold can be reported either way. A larger
+  `--exact-up-to` gives an exact answer, at the cost of $`O(n^3)`$ operations on integers of
+  $`O(n \log \|\mathbf{B}'\|)`$ bits, for the largest norm $`\|\mathbf{B}'\|`$ of a row.
+- **Only q-ary inputs can be checked without the transformation.**
+- **64-bit integers.** The entries of the bases and of a given $`\mathbf{U}`$ must fit in 64
+  bits. So must those of a reconstructed $`\mathbf{U}`$: if one does not, the lattice check
+  fails, although the lattice may be the same.
+- **Full rank.** The rows of both bases must be linearly independent.
+
+## References
+
+[KEF21] P. Kirchner, T. Espitau, P.-A. Fouque. Towards Faster Polynomial-Time Lattice Reduction.
+CRYPTO 2021. https://doi.org/10.1007/978-3-030-84245-1_26
+
+[Sey93] M. Seysen. Simultaneous Reduction of a Lattice Basis and its Reciprocal Basis.
+Combinatorica 13(3), 1993. https://doi.org/10.1007/BF01202355

@@ -1,21 +1,24 @@
 //! An independent verifier of reduction results.
 //!
-//! [`verify`] checks that an output basis generates the same lattice as the input and reports how
-//! well it satisfies the LLL conditions:
+//! [`verify`] checks that an output basis $`\mathbf{B}'`$ generates the same lattice as the input
+//! basis $`\mathbf{B}`$, that is, $`\mathbf{B}' = \mathbf{U}\mathbf{B}`$ for an integer matrix
+//! $`\mathbf{U}`$ with $`\det \mathbf{U} = \pm 1`$, and reports how well $`\mathbf{B}'`$ satisfies
+//! the LLL conditions:
 //!
-//! - With a transformation **U** (output = **U** · input), the product is checked exactly by
-//!   Freivalds' randomized test in big-integer arithmetic ([`transform_matches`]), and **U** is
-//!   checked to be unimodular through its determinant modulo random primes
-//!   ([`unimodular_sign`]).
-//! - Without one, for a q-ary input as `latticegen` writes it, **U** is reconstructed exactly
-//!   from the q-ary structure ([`qary_transform`]), which also checks that every output vector
-//!   lies in the lattice. This is how the outputs of other tools, which do not return **U**, are
-//!   verified.
+//! - With a transformation $`\mathbf{U}`$ given, the product is checked by Freivalds' randomized
+//!   test in exact big-integer arithmetic ([`transform_matches`]), and $`\mathbf{U}`$ is checked to
+//!   be unimodular through its determinant modulo random primes ([`unimodular_sign`]).
+//! - Without one, for a q-ary input as `latticegen` writes it, $`\mathbf{U}`$ is reconstructed
+//!   exactly from the q-ary structure ([`qary_transform`]), which also checks that every output
+//!   vector lies in the lattice. This is how the benchmark harness verifies the outputs of other
+//!   tools.
 //! - The LLL conditions are checked exactly by fraction-free Gram–Schmidt in small dimensions
 //!   ([`lll_report_exact`]) and in double-double arithmetic above ([`lll_report`]).
 //!
-//! The determinant and Freivalds checks are randomized: a wrong result passes with a
-//! probability that is negligible for the default numbers of trials and primes.
+//! The determinant and Freivalds checks are randomized, with error probabilities given in the
+//! documentation of [`transform_matches`] and [`unimodular_sign`]. They are deterministic for a
+//! given seed, so these probabilities hold for results that do not depend on the seed: the checks
+//! catch wrong results, not a basis crafted with knowledge of the seed.
 
 mod freivalds;
 mod lll;
@@ -37,7 +40,7 @@ pub struct VerifyOptions {
     pub conditions: LllConditions,
     /// The number of Freivalds trials.
     pub trials: usize,
-    /// The number of random primes for the determinant of **U**.
+    /// The number of random primes for the determinant of $`\mathbf{U}`$.
     pub primes: usize,
     /// The seed of the randomized checks.
     pub seed: u64,
@@ -57,7 +60,7 @@ impl Default for VerifyOptions {
     }
 }
 
-/// Where the transformation **U** of a verified result came from.
+/// Where the transformation $`\mathbf{U}`$ of a verified result came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransformSource {
     /// It was given with the result.
@@ -69,11 +72,12 @@ pub enum TransformSource {
 /// Whether the output generates the same lattice as the input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LatticeCheck {
-    /// Same lattice: output = **U** · input with det **U** = `det_sign` (±1).
+    /// Same lattice: $`\mathbf{B}' = \mathbf{U}\mathbf{B}`$ with $`\det \mathbf{U}`$ = `det_sign`,
+    /// which is 1 or −1.
     Verified {
-        /// Where **U** came from.
+        /// Where $`\mathbf{U}`$ came from.
         via: TransformSource,
-        /// The determinant of **U**.
+        /// The determinant of $`\mathbf{U}`$.
         det_sign: i8,
     },
     /// Not the same lattice, or the transformation is wrong.
@@ -101,7 +105,8 @@ pub struct Verification {
 }
 
 /// Verifies that `output` is a basis of the lattice of `input` and reports its LLL conditions and
-/// quality. `transform` is the **U** with output = **U** · input, when the reduction returned one.
+/// quality. `transform` is the matrix $`\mathbf{U}`$ with $`\mathbf{B}' = \mathbf{U}\mathbf{B}`$ for
+/// the `input` $`\mathbf{B}`$ and the `output` $`\mathbf{B}'`$, when the reduction returned one.
 pub fn verify(
     input: &IntMatrix,
     output: &IntMatrix,

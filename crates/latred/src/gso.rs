@@ -1,11 +1,17 @@
 //! Gram–Schmidt data of a basis through the R-factor of a QR decomposition.
 //!
-//! For basis rows **b**<sub>1</sub>, …, **b**<sub>n</sub>, the R-factor is the upper-triangular
-//! n × n matrix with R<sub>ii</sub> = ‖**b**<sub>i</sub><sup>\*</sup>‖ and
-//! R<sub>ij</sub> = ⟨**b**<sub>j</sub>, **b**<sub>i</sub><sup>\*</sup>⟩ / ‖**b**<sub>i</sub><sup>\*</sup>‖
-//! for i < j, so that μ<sub>ji</sub> = R<sub>ij</sub> / R<sub>ii</sub>. It is computed with
-//! Householder reflections, in double precision ([`f64`]) or in double-double precision
-//! ([`Dd`]).
+//! For basis rows $`\mathbf{b}_1, \dots, \mathbf{b}_n`$ with Gram–Schmidt vectors
+//! $`\mathbf{b}_1^*, \dots, \mathbf{b}_n^*`$, the R-factor is the upper-triangular $`n \times n`$
+//! matrix $`\mathbf{R}`$ with
+//!
+//! ```math
+//! R_{ii} = \|\mathbf{b}_i^*\|, \qquad
+//! R_{ij} = \frac{\langle \mathbf{b}_j, \mathbf{b}_i^* \rangle}{\|\mathbf{b}_i^*\|} \quad (i < j),
+//! ```
+//!
+//! so that $`\mu_{ji} = R_{ij} / R_{ii}`$. It is computed with Householder reflections, in double
+//! precision ([`f64`]) or in double-double precision ([`Dd`]). The methods of [`RFactor`] count
+//! indices from 0, so `diag(0)` is $`R_{11}`$.
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
@@ -91,17 +97,18 @@ pub struct RFactor<T> {
 }
 
 impl<T: Real> RFactor<T> {
-    /// The rank n.
+    /// The rank $`n`$.
     pub fn n(&self) -> usize {
         self.n
     }
 
-    /// R<sub>ij</sub>, zero below the diagonal.
+    /// The entry in row `i` and column `j`, counted from 0, which is zero below the diagonal.
     pub fn get(&self, i: usize, j: usize) -> T {
         self.data[i * self.n + j]
     }
 
-    /// R<sub>ii</sub> = ‖**b**<sub>i</sub><sup>\*</sup>‖.
+    /// The diagonal entry in row `i`, counted from 0: the norm of the Gram–Schmidt vector of
+    /// basis row `i`.
     pub fn diag(&self, i: usize) -> T {
         self.data[i * self.n + i]
     }
@@ -114,8 +121,8 @@ const PARALLEL_WORK: usize = 1 << 15;
 /// precision of `T`.
 ///
 /// Fails with [`Error::NotFullRank`] when the rows are linearly dependent at the precision of
-/// `T`: when some ‖**b**<sub>k</sub><sup>\*</sup>‖ is below 16 n ε ‖**b**<sub>k</sub>‖ for the unit
-/// roundoff ε of `T`, which rounding errors cannot be told apart from. Fails with
+/// `T`: when some $`\|\mathbf{b}_k^*\| \le 16 n \varepsilon \|\mathbf{b}_k\|`$ for the unit
+/// roundoff $`\varepsilon`$ of `T`, a norm that rounding errors alone can produce. Fails with
 /// [`Error::Overflow`] when a value is not finite.
 pub fn r_factor<T: Real>(b: &IntMatrix) -> Result<RFactor<T>> {
     let (n, d) = (b.nrows(), b.ncols());

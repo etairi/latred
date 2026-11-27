@@ -36,6 +36,43 @@ fn reads_the_layouts_of_fplll_and_blaster() {
 }
 
 #[test]
+fn reads_windows_line_endings_and_encodings() {
+    let expected = io::parse_matrix(LATTICEGEN).unwrap();
+    let crlf = LATTICEGEN.replace('\n', "\r\n");
+    assert_eq!(io::parse_matrix(&crlf).unwrap(), expected);
+    assert_eq!(
+        io::parse_matrix(&format!("\u{feff}{crlf}")).unwrap(),
+        expected
+    );
+
+    let utf8_bom = [&[0xef, 0xbb, 0xbf][..], crlf.as_bytes()].concat();
+    let utf16le: Vec<u8> = [0xff, 0xfe]
+        .into_iter()
+        .chain(crlf.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    let utf16be: Vec<u8> = [0xfe, 0xff]
+        .into_iter()
+        .chain(crlf.encode_utf16().flat_map(u16::to_be_bytes))
+        .collect();
+    let path = std::env::temp_dir().join(format!("latred-io-test-{}.lat", std::process::id()));
+    for bytes in [crlf.as_bytes(), &utf8_bom, &utf16le, &utf16be] {
+        assert_eq!(io::read_matrix(bytes).unwrap(), expected);
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(io::read_matrix_file(&path).unwrap(), expected);
+    }
+    std::fs::remove_file(&path).unwrap();
+
+    // Odd-length UTF-16, an unpaired surrogate and bytes that are not UTF-8.
+    for bytes in [
+        &utf16le[..utf16le.len() - 1],
+        &[0xff, 0xfe, 0x00, 0xd8][..],
+        &[b'[', b'[', 0xc3, b']', b']'][..],
+    ] {
+        assert!(matches!(io::read_matrix(bytes), Err(Error::Io(_))));
+    }
+}
+
+#[test]
 fn writes_what_it_reads() {
     let mut rng = Rng::new(7);
     for (rows, cols) in [(1, 1), (3, 5), (20, 20)] {

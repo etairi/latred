@@ -1,9 +1,10 @@
 //! Quality measures of a basis.
 //!
-//! The profile is (lg ‖**b**<sub>1</sub><sup>\*</sup>‖, …, lg ‖**b**<sub>n</sub><sup>\*</sup>‖)
-//! with lg the binary logarithm. The slope, the root Hermite factor and the potential follow the
-//! formulas of BLASter's `stats.py` \[DPS25\], so that the numbers of the two libraries compare
-//! directly.
+//! The profile of a basis $`\mathbf{b}_1, \dots, \mathbf{b}_n`$ of a lattice $`\Lambda`$ is
+//! $`(\ell_1, \dots, \ell_n)`$ with $`\ell_i = \lg \|\mathbf{b}_i^*\|`$, for the binary logarithm
+//! $`\lg`$ and the Gram–Schmidt vectors $`\mathbf{b}_i^*`$. The slope, the root Hermite factor and
+//! the potential follow the formulas of BLASter's `stats.py` \[DPS25\], so that the numbers of the
+//! two libraries compare directly.
 //!
 //! \[DPS25\] L. Ducas, L. N. Pulles, M. Stevens. Towards a Modern LLL Implementation. ASIACRYPT
 //! 2025. <https://eprint.iacr.org/2025/774>
@@ -23,8 +24,13 @@ pub fn profile_from_diagonal<T: Real>(diag: impl IntoIterator<Item = T>) -> Vec<
     diag.into_iter().map(|x| x.to_f64().abs().log2()).collect()
 }
 
-/// The slope of the least-squares line through the profile, as in BLASter's `slope`. A slope
-/// closer to zero means a more reduced basis.
+/// The slope of the least-squares line through the profile, as in BLASter's `slope`:
+///
+/// ```math
+/// \frac{\sum_{i=1}^n (i - c)\,\ell_i}{\sum_{i=1}^n (i - c)^2}, \qquad c = \frac{n+1}{2}.
+/// ```
+///
+/// A slope closer to zero means a more reduced basis.
 pub fn slope(profile: &[f64]) -> f64 {
     let n = profile.len();
     if n < 2 {
@@ -40,7 +46,7 @@ pub fn slope(profile: &[f64]) -> f64 {
     num / den
 }
 
-/// The root Hermite factor (‖**b**<sub>1</sub>‖ / det(Λ)<sup>1/n</sup>)<sup>1/n</sup>, as in
+/// The root Hermite factor $`\bigl(\|\mathbf{b}_1\| / \det(\Lambda)^{1/n}\bigr)^{1/n}`$, as in
 /// BLASter's `rhf`.
 pub fn rhf(profile: &[f64]) -> f64 {
     let n = profile.len() as f64;
@@ -48,9 +54,9 @@ pub fn rhf(profile: &[f64]) -> f64 {
     ((profile[0] - mean) / n).exp2()
 }
 
-/// The quantity Σ<sub>i</sub> (n − i + 1) lg ‖**b**<sub>i</sub><sup>\*</sup>‖ (i from 1), which is
-/// what BLASter's `potential` reports. It is half the binary logarithm of the potential
-/// Π<sub>i</sub> ‖**b**<sub>i</sub><sup>\*</sup>‖<sup>2(n−i+1)</sup> of \[DPS25, Sec. 2.3\].
+/// The quantity $`\sum_{i=1}^n (n - i + 1)\,\ell_i`$, which is what BLASter's `potential`
+/// reports. It is half the binary logarithm of the potential
+/// $`\prod_{i=1}^n \|\mathbf{b}_i^*\|^{2(n-i+1)}`$ of \[DPS25, Sec. 2.3\].
 pub fn log_potential(profile: &[f64]) -> f64 {
     let n = profile.len();
     profile
@@ -60,7 +66,7 @@ pub fn log_potential(profile: &[f64]) -> f64 {
         .sum()
 }
 
-/// The natural logarithm of Γ(n/2 + 1), exactly up to rounding.
+/// The natural logarithm of $`\Gamma(n/2 + 1)`$, exactly up to rounding.
 fn ln_gamma_half_plus_one(n: usize) -> f64 {
     if n.is_multiple_of(2) {
         (1..=n / 2).map(|i| (i as f64).ln()).sum()
@@ -70,9 +76,10 @@ fn ln_gamma_half_plus_one(n: usize) -> f64 {
     }
 }
 
-/// The Gaussian heuristic GH(n) det(Λ)<sup>1/n</sup> for the length of a shortest nonzero vector,
-/// with GH(n) = Γ(n/2 + 1)<sup>1/n</sup> / √π computed exactly. BLASter uses an approximation of
-/// GH(n) from n = 100 on, so the two differ slightly there.
+/// The Gaussian heuristic $`\mathrm{GH}(n) \det(\Lambda)^{1/n}`$ for the length of a shortest
+/// nonzero vector, with $`\mathrm{GH}(n) = \Gamma(n/2 + 1)^{1/n} / \sqrt{\pi}`$ computed exactly.
+/// BLASter uses the approximation $`\sqrt{n / (2 \pi e)}`$ of $`\mathrm{GH}(n)`$ from $`n = 100`$
+/// on, so the two differ slightly there.
 pub fn gaussian_heuristic(profile: &[f64]) -> f64 {
     let n = profile.len();
     let log2_det = profile.iter().sum::<f64>();
@@ -83,9 +90,9 @@ pub fn gaussian_heuristic(profile: &[f64]) -> f64 {
 /// The quality measures of a basis together.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Quality {
-    /// The rank.
+    /// The rank $`n`$.
     pub n: usize,
-    /// lg ‖**b**<sub>1</sub>‖.
+    /// $`\lg \|\mathbf{b}_1\|`$.
     pub log2_b1: f64,
     /// See [`slope`].
     pub slope: f64,
@@ -93,7 +100,7 @@ pub struct Quality {
     pub rhf: f64,
     /// See [`log_potential`].
     pub log_potential: f64,
-    /// lg det(Λ), the sum of the profile.
+    /// $`\lg \det(\Lambda)`$, the sum of the profile.
     pub log2_det: f64,
 }
 

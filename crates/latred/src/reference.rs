@@ -1,9 +1,9 @@
 //! A slow exact LLL, the reference that the fast reductions are tested against.
 //!
-//! This is the integral LLL algorithm from Cohen's book \[Coh93, Sec. 2.6\] with a rational δ.
-//! All Gram–Schmidt quantities are integers (d<sub>i</sub> and λ<sub>ij</sub> =
-//! d<sub>j</sub> μ<sub>ij</sub>), so the result is exactly δ-LLL-reduced with
-//! |μ<sub>ij</sub>| ≤ 1/2. It runs on big integers and is meant for small ranks.
+//! This is the integral LLL algorithm from Cohen's book \[Coh93, Sec. 2.6\] with a rational
+//! $`\delta`$. All Gram–Schmidt quantities are integers ($`d_i`$ and
+//! $`\lambda_{ij} = d_j \mu_{ij}`$), so the result is exactly $`\delta`$-LLL-reduced with
+//! $`|\mu_{ij}| \le 1/2`$. It runs on big integers and is meant for small ranks.
 //!
 //! \[Coh93\] H. Cohen. A Course in Computational Algebraic Number Theory. Graduate Texts in
 //! Mathematics 138, Springer, 1993.
@@ -14,8 +14,9 @@ use num_traits::{Signed, ToPrimitive, Zero};
 
 use crate::{Error, IntMatrix, Result};
 
-/// Reduces the basis whose rows are `b` with δ = `delta_num` / `delta_den`, which must lie in
-/// (1/4, 1). Returns the reduced basis and the unimodular **U** with reduced = **U** · `b`.
+/// Reduces the basis $`\mathbf{B}`$ whose rows are `b` with $`\delta`$ = `delta_num` /
+/// `delta_den`, which must lie in $`(1/4, 1)`$. Returns the reduced basis $`\mathbf{B}'`$ and the
+/// unimodular $`\mathbf{U}`$ with $`\mathbf{B}' = \mathbf{U}\mathbf{B}`$.
 pub fn lll(b: &IntMatrix, delta_num: u64, delta_den: u64) -> Result<(IntMatrix, IntMatrix)> {
     assert!(
         4 * delta_num > delta_den && delta_num < delta_den,
@@ -89,7 +90,7 @@ pub fn lll(b: &IntMatrix, delta_num: u64, delta_den: u64) -> Result<(IntMatrix, 
     Ok((to_matrix(&bb)?, to_matrix(&h)?))
 }
 
-/// Cohen's RED(k, l): size-reduce b_k with respect to b_l.
+/// Cohen's RED(k, l): size-reduce $`\mathbf{b}_k`$ with respect to $`\mathbf{b}_l`$.
 fn red(
     k: usize,
     l: usize,
@@ -118,7 +119,8 @@ fn red(
     }
 }
 
-/// Cohen's SWAP(k): exchange b_k and b_{k-1} and update the Gram–Schmidt quantities.
+/// Cohen's SWAP(k): exchange $`\mathbf{b}_k`$ and $`\mathbf{b}_{k-1}`$ and update the Gram–Schmidt
+/// quantities.
 fn swap(
     k: usize,
     kmax: usize,

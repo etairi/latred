@@ -1,5 +1,5 @@
-//! Double-double arithmetic: an unevaluated sum `hi + lo` of two doubles, with about 106 bits of
-//! precision.
+//! Double-double arithmetic: an unevaluated sum $`\mathrm{hi} + \mathrm{lo}`$ of two doubles, with
+//! about 106 bits of precision.
 //!
 //! The verifier uses it so that its Gram–Schmidt data does not share the rounding errors of the
 //! double-precision code it checks. The algorithms are the classical error-free transformations
@@ -9,7 +9,8 @@
 use std::cmp::Ordering;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
-/// A double-double number `hi + lo` with `|lo| <= ulp(hi) / 2`.
+/// A double-double number $`\mathrm{hi} + \mathrm{lo}`$ with
+/// $`|\mathrm{lo}| \le \mathrm{ulp}(\mathrm{hi})/2`$.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Dd {
     /// The leading double.
@@ -53,7 +54,7 @@ impl Dd {
         Self::from_i128(x as i128)
     }
 
-    /// The integer `x`, exactly when `|x| < 2^106`, otherwise rounded.
+    /// The integer `x`, exactly when $`|x| < 2^{106}`$, otherwise rounded.
     pub fn from_i128(x: i128) -> Dd {
         let hi = x as f64;
         // `hi` is an integer within 2^127 of x, so the remainder is exact in i128.

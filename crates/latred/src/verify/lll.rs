@@ -8,12 +8,12 @@ use crate::{Error, IntMatrix, Result};
 /// The LLL conditions a basis is checked against.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LllConditions {
-    /// The Lovász parameter δ.
+    /// The Lovász parameter $`\delta`$.
     pub delta: f64,
-    /// The size-reduction bound η on |μ<sub>ij</sub>|, 0.51 by default as in fplll.
+    /// The size-reduction bound $`\eta`$ on $`|\mu_{ij}|`$, 0.51 by default as in fplll.
     pub eta: f64,
-    /// Relative slack: Lovász' condition is accepted down to δ(1 − tolerance) and size
-    /// reduction up to η + tolerance, so that rounding in the reduction does not fail a check.
+    /// The slack $`t`$ for rounding in the reduction: Lovász' condition is accepted down to
+    /// $`\delta(1 - t)`$ and size reduction up to $`\eta + t`$.
     pub tolerance: f64,
 }
 
@@ -28,32 +28,48 @@ impl Default for LllConditions {
 }
 
 /// How a basis satisfies the LLL conditions.
+///
+/// A basis $`\mathbf{b}_1, \dots, \mathbf{b}_n`$ with Gram–Schmidt vectors $`\mathbf{b}_i^*`$ and
+/// coefficients $`\mu_{ij}`$ is size-reduced when $`|\mu_{ij}| \le \eta`$ for all $`i > j`$, and
+/// weakly reduced when every Lovász ratio
+///
+/// ```math
+/// L_k = \frac{\mu_{k,k-1}^2 \|\mathbf{b}_{k-1}^*\|^2 + \|\mathbf{b}_k^*\|^2}{\|\mathbf{b}_{k-1}^*\|^2},
+/// \qquad 2 \le k \le n,
+/// ```
+///
+/// is at least $`\delta`$. It is $`\delta`$-LLL-reduced when it is both. Both checks allow the
+/// slack of [`LllConditions::tolerance`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct LllReport {
-    /// The rank.
+    /// The rank $`n`$.
     pub n: usize,
-    /// The largest |μ<sub>ij</sub>| over i > j, or 0 for n = 1.
+    /// The largest $`|\mu_{ij}|`$ over $`i > j`$, or 0 for $`n = 1`$.
     pub max_mu: f64,
-    /// The smallest Lovász ratio (μ<sub>k,k−1</sub><sup>2</sup> ‖**b**<sub>k−1</sub><sup>\*</sup>‖<sup>2</sup> + ‖**b**<sub>k</sub><sup>\*</sup>‖<sup>2</sup>) / ‖**b**<sub>k−1</sub><sup>\*</sup>‖<sup>2</sup>, or +∞ for n = 1.
+    /// The smallest Lovász ratio $`L_k`$, or $`+\infty`$ for $`n = 1`$.
     pub min_lovasz: f64,
-    /// The index k (from 1) of the smallest Lovász ratio, or 0 for n = 1.
+    /// The index $`k`$ (from 1) of the smallest Lovász ratio, or 0 for $`n = 1`$.
     pub lovasz_index: usize,
-    /// Whether |μ<sub>ij</sub>| ≤ η for all i > j.
+    /// Whether $`|\mu_{ij}| \le \eta`$ for all $`i > j`$.
     pub size_reduced: bool,
-    /// Whether every Lovász ratio is at least δ.
+    /// Whether $`L_k \ge \delta`$ for all $`k`$.
     pub weakly_reduced: bool,
     /// Whether the check was exact (fraction-free) or in double-double arithmetic.
     pub exact: bool,
 }
 
 impl LllReport {
-    /// Whether the basis is δ-LLL-reduced: size-reduced and weakly reduced.
+    /// Whether the basis is $`\delta`$-LLL-reduced: size-reduced and weakly reduced.
     pub fn lll_reduced(&self) -> bool {
         self.size_reduced && self.weakly_reduced
     }
 }
 
 /// The LLL report of the basis whose rows are `b`, from a double-double R-factor.
+///
+/// This is not a proof: the coefficients and ratios carry the rounding errors of a Householder
+/// QR decomposition in double-double arithmetic, about 106 bits, so a basis within those errors
+/// of a threshold can be reported either way. [`lll_report_exact`] is exact.
 pub fn lll_report(b: &IntMatrix, c: &LllConditions) -> Result<LllReport> {
     let r = r_factor::<Dd>(b)?;
     let n = r.n();
@@ -91,9 +107,10 @@ pub fn lll_report(b: &IntMatrix, c: &LllConditions) -> Result<LllReport> {
 }
 
 /// The LLL report of the basis whose rows are `b`, computed exactly with the fraction-free
-/// Gram–Schmidt quantities d<sub>i</sub> (the leading minors of the Gram matrix) and
-/// λ<sub>ij</sub> = d<sub>j</sub> μ<sub>ij</sub>, which are integers. The cost is O(n<sup>3</sup>)
-/// operations on integers of O(n log ‖**B**‖) bits, so it is meant for small ranks.
+/// Gram–Schmidt quantities, which are integers: the leading principal minors $`d_i`$ of the Gram
+/// matrix and $`\lambda_{ij} = d_j \mu_{ij}`$. The cost is $`O(n^3)`$ operations on integers of
+/// $`O(n \log \|\mathbf{B}\|)`$ bits, for the largest norm $`\|\mathbf{B}\|`$ of a row, so it is
+/// meant for small ranks.
 pub fn lll_report_exact(b: &IntMatrix, c: &LllConditions) -> Result<LllReport> {
     let n = b.nrows();
     let gram: Vec<Vec<BigInt>> = (0..n)

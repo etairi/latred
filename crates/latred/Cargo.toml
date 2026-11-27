@@ -12,6 +12,10 @@ categories = ["mathematics", "cryptography"]
 # Not published until the first release is approved.
 publish = false
 
+[package.metadata.docs.rs]
+# Renders the formulas of the documentation, see katex-header.html.
+rustdoc-args = ["--html-in-header", "katex-header.html"]
+
 [dependencies]
 num-bigint.workspace = true
 num-integer.workspace = true

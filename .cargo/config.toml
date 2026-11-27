@@ -1,0 +1,4 @@
+[alias]
+# The API documentation with the KaTeX header that renders its formulas, as on docs.rs.
+# `cargo docs --open` also opens it.
+docs = ["doc", "-p", "latred", "--no-deps", "--config", "build.rustdocflags=[\"--html-in-header\",\"crates/latred/katex-header.html\"]"]

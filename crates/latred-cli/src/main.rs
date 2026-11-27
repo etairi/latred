@@ -8,7 +8,6 @@
 //!
 //! Results are printed as one line of JSON. Bases are read and written in fplll's format.
 
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -36,7 +35,7 @@ struct ConditionArgs {
     /// Size-reduction bound η.
     #[arg(long, default_value_t = 0.51)]
     eta: f64,
-    /// Relative slack on δ and η for rounding in the reduction.
+    /// Slack t for rounding in the reduction: δ is relaxed to δ(1 − t) and η to η + t.
     #[arg(long, default_value_t = 1e-9)]
     tolerance: f64,
     /// Check the LLL conditions exactly up to this rank, in double-double above.
@@ -131,11 +130,7 @@ enum GenKind {
 
 fn read_basis(path: &PathBuf) -> Result<IntMatrix, String> {
     if path.as_os_str() == "-" {
-        let mut text = String::new();
-        std::io::stdin()
-            .read_to_string(&mut text)
-            .map_err(|e| e.to_string())?;
-        io::parse_matrix(&text).map_err(|e| format!("standard input: {e}"))
+        io::read_matrix(std::io::stdin().lock()).map_err(|e| format!("standard input: {e}"))
     } else {
         io::read_matrix_file(path).map_err(|e| format!("{}: {e}", path.display()))
     }

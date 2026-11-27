@@ -2,7 +2,7 @@
 /target
 
 # Local notes and benchmark data, not part of the repository
-/docs/
+/notes/
 /bench/
 
 # Profiling output

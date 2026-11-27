@@ -2,10 +2,10 @@ use crate::IntMatrix;
 
 /// The structure of a q-ary basis as `latticegen q` writes it, in any row order.
 ///
-/// k rows are q·**e**<sub>j</sub> for the q-columns j, and the other rows are
-/// **e**<sub>i</sub> + Σ<sub>j</sub> a<sub>ij</sub> **e**<sub>j</sub> for the identity columns i,
-/// with the sum over the q-columns. The lattice is the set of **x** with
-/// x<sub>j</sub> ≡ Σ<sub>i</sub> x<sub>i</sub> a<sub>ij</sub> (mod q) for every q-column j.
+/// $`k`$ rows are $`q\,\mathbf{e}_j`$ for the q-columns $`j`$, and the other rows are
+/// $`\mathbf{e}_i + \sum_j a_{ij} \mathbf{e}_j`$ for the identity columns $`i`$, with the sum over
+/// the q-columns. The lattice is the set of the $`\mathbf{x} \in \mathbb{Z}^n`$ with
+/// $`x_j \equiv \sum_i x_i a_{ij} \pmod q`$ for every q-column $`j`$.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QaryStructure {
     /// The modulus.
@@ -77,8 +77,14 @@ pub fn detect_qary(b: &IntMatrix) -> Option<QaryStructure> {
     Some(QaryStructure { q, identity, qcols })
 }
 
-/// The transformation **U** with output = **U** · input for a q-ary input, reconstructed exactly
-/// from its structure, or the reason why an output row is not in the lattice.
+/// The transformation $`\mathbf{U}`$ with $`\mathbf{B}' = \mathbf{U}\mathbf{B}`$ for a q-ary
+/// `input` $`\mathbf{B}`$ and the `output` $`\mathbf{B}'`$, reconstructed exactly from the
+/// structure, or the reason why an output row is not in the lattice.
+///
+/// Row $`r`$ of $`\mathbf{U}`$ has the entry $`v_i`$ at the row of identity column $`i`$ and
+/// $`(v_j - \sum_i v_i a_{ij}) / q`$ at the row of q-column $`j`$, for the output row
+/// $`\mathbf{v}`$. These divisions are exact if and only if $`\mathbf{v}`$ lies in the lattice,
+/// and the product $`\mathbf{U}\mathbf{B}`$ then equals $`\mathbf{B}'`$ by construction.
 pub fn qary_transform(
     input: &IntMatrix,
     output: &IntMatrix,
