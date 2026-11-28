@@ -22,5 +22,6 @@ num-traits.workspace = true
 rayon.workspace = true
 
 [lints.rust]
-unsafe_code = "forbid"
+# Denied everywhere except the run-time choice of the AVX2 kernels in `lll::local`.
+unsafe_code = "deny"
 missing_docs = "warn"

@@ -101,7 +101,8 @@ pub enum GlobalStep {
 pub struct Params {
     /// The factor $`\delta \in (1/4, 1)`$ of Lovász' condition. Default 0.99.
     pub delta: f64,
-    /// The segment size $`\ell \ge 2`$. Default 64, as in \[DPS25\].
+    /// The segment size $`\ell \ge 2`$. Default 64, as in \[DPS25\]. Larger segments need fewer
+    /// iterations and more precision.
     pub segment: usize,
     /// The depth of deep insertions in the segments, or 0 for LLL. \[DPS25\] uses 4.
     pub depth: usize,
@@ -451,6 +452,8 @@ impl<'p> Driver<'p> {
         } = self;
         let segments = &mut segments[..count];
         let r = &*r;
+        #[cfg(test)]
+        local::LOCAL_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         timed(&mut timings.local, || {
             segments
                 .par_iter_mut()

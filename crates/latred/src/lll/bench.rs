@@ -285,3 +285,114 @@ fn bench_qr_blocks() {
         println!("{line}");
     }
 }
+
+/// The kernels on the inputs of real reductions, against the kernels of latred 0.1.1.
+/// `LATRED_BENCH_INSTANCES` lists bases in fplll's format (comma-separated) and
+/// `LATRED_BENCH_DEPTH` the depth (default 0, LLL). The inputs are captured with the thread
+/// count of `LATRED_BENCH_THREADS`, and the kernels then run one after another on one thread.
+/// The critical path is the sum over the local steps of their slowest call, a lower bound on the
+/// wall time of the local steps on any number of threads.
+#[test]
+#[ignore = "microbenchmark"]
+fn bench_kernels() {
+    use super::local::reference::Reference;
+    use super::local::{CAPTURE, Counters, Segment};
+    let paths = std::env::var("LATRED_BENCH_INSTANCES").expect("set LATRED_BENCH_INSTANCES");
+    let depth: usize = std::env::var("LATRED_BENCH_DEPTH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let t = threads();
+    println!("\nKernels on the inputs of real reductions, depth {depth}, milliseconds");
+    println!(
+        "instance | calls | steps | tests | candidates | nonzero | R entries | swaps | rotated | \
+         widened | 0.1.1 | now | speedup | critical path 0.1.1 | now"
+    );
+    for path in paths.split(',') {
+        let b = crate::io::read_matrix_file(path.trim()).unwrap();
+        *CAPTURE.lock().unwrap() = Some(Vec::new());
+        let p = super::Params {
+            depth,
+            threads: t,
+            ..Default::default()
+        };
+        super::reduce(&b, &p).unwrap();
+        let corpus = CAPTURE.lock().unwrap().take().unwrap();
+        let run = |seg: &mut Segment, w: usize, r: &[f64]| {
+            seg.reset(w);
+            seg.r.copy_from_slice(r);
+            if depth == 0 {
+                seg.lll(0.99)
+            } else {
+                seg.deep_lll(0.99, depth, Default::default())
+            }
+            .unwrap();
+        };
+        let run_ref = |seg: &mut Reference, w: usize, r: &[f64]| {
+            seg.reset(w);
+            seg.r.copy_from_slice(r);
+            if depth == 0 {
+                seg.lll(0.99)
+            } else {
+                seg.deep_lll(0.99, depth, Default::default())
+            }
+            .unwrap();
+        };
+        let (mut seg, mut reference) = (Segment::default(), Reference::default());
+        let mut total = Counters::default();
+        let mut per_call = Vec::with_capacity(corpus.len());
+        for (_, w, r) in &corpus {
+            let d_ref = best(2, || run_ref(&mut reference, *w, r));
+            let d = best(2, || run(&mut seg, *w, r));
+            total += seg.counters;
+            assert_eq!(seg.v, reference.v);
+            assert!(
+                seg.r
+                    .iter()
+                    .zip(&reference.r)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            per_call.push((d_ref, d));
+        }
+        let all_ref = best(3, || {
+            for (_, w, r) in &corpus {
+                run_ref(&mut reference, *w, r);
+            }
+        });
+        let all = best(3, || {
+            for (_, w, r) in &corpus {
+                run(&mut seg, *w, r);
+            }
+        });
+        let mut steps = std::collections::BTreeMap::<u64, (Duration, Duration)>::new();
+        for ((step, _, _), (d_ref, d)) in corpus.iter().zip(&per_call) {
+            let e = steps.entry(*step).or_default();
+            e.0 = e.0.max(*d_ref);
+            e.1 = e.1.max(*d);
+        }
+        let critical_ref: Duration = steps.values().map(|e| e.0).sum();
+        let critical: Duration = steps.values().map(|e| e.1).sum();
+        let name = std::path::Path::new(path.trim())
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        println!(
+            "{name} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.2}x | {} | {}",
+            corpus.len(),
+            total.steps,
+            total.tests,
+            total.candidates,
+            total.nonzero,
+            total.r_entries,
+            total.swaps,
+            total.rotated,
+            total.widened,
+            ms(all_ref),
+            ms(all),
+            all_ref.as_secs_f64() / all.as_secs_f64(),
+            ms(critical_ref),
+            ms(critical)
+        );
+    }
+}
