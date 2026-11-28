@@ -14,7 +14,8 @@ latred verify --input in.lat --output out.lat --transform u.lat --require lll
 
 ## Algorithm
 
-Let $`\ell`$ be the segment size, 64 by default as in [DPS25]. Each iteration [DPS25, Alg. 2]
+Let $`\ell`$ be the segment size, 64 by default as in [DPS25] (see
+[Segment size](#segment-size)). Each iteration [DPS25, Alg. 2]
 
 1. computes the R-factor of the basis with a Householder QR decomposition in double precision,
 2. splits the basis into segments of $`\ell`$ consecutive vectors, starting at index
@@ -42,7 +43,15 @@ weakly reduced output.
 Before the reduction, `latred lll` reverses a basis whose last row has a single nonzero entry, a
 q-ary basis in the layout of fplll's `latticegen` with its q-vectors last, as BLASter does.
 `--no-reverse` keeps the order. The transformation written with `--transform` refers to the
-input as given.
+input as given. The library's `lll::reduce` keeps the order it is given, so reverse such bases
+first (`IntMatrix::reverse_rows`), including those of `generate::qary`: in the given order, the
+Gram–Schmidt norms span more bits and double precision runs out sooner. At dimension 1024 with a
+30-bit modulus, every basis tried failed with a `Precision` error in the given order and reduced
+in the reversed one. At dimension 512 the reversed order was faster, and it is the order in which
+segments larger than 64 stayed within double precision (see [Segment size](#segment-size)).
+The transformation of the reversed basis $`\mathbf{P}\mathbf{B}`$ is $`\mathbf{U}`$, and that of
+$`\mathbf{B}`$ is $`\mathbf{U}\mathbf{P}`$: reverse the order of the entries in each row of
+$`\mathbf{U}`$.
 
 ## Options
 
@@ -111,12 +120,32 @@ basis.
   blocks where nothing changed. It computes $`\mathbf{R}_{11}^{-1}\mathbf{R}_{12}`$ with a
   triangular solve, where BLASter forms the inverse of $`\mathbf{R}_{11}`$ explicitly, and
   runs its loop over the tree in Python.
+- **The segment kernels** keep the transformation of a segment in double precision while a
+  bound on its entries stays at most $`2^{52}`$, so that every update is exact, and in checked
+  64-bit integers beyond. They update it once per size-reduced column, with all the column's
+  coefficients, skip the division in size-reduction tests whose coefficient is certainly 0, and
+  run as AVX2 code on x86-64 processors that have it. BLASter updates 64-bit integers once per
+  coefficient.
 - **The global update** multiplies only the basis vectors that the global step changed.
 - **The transformation** $`\mathbf{U}`$ is computed only on request.
 
 The rest follows BLASter at commit `a3ce954`: the segments, their alternation, the rounding rules
 (half away from zero in the segments, half to even in the global steps), and the order of the
 global steps over the same tree of intervals.
+
+## Segment size
+
+Larger segments do more of the work in the parallel local reductions and leave fewer iterations,
+each with two QR decompositions and a global step. [DPS25, Fig. 7] found $`\ell = 96`$ faster
+than $`\ell = 64`$ at dimensions 512 and 1024. Larger segments also need more precision. On
+q-ary bases of dimension 512 and 1024 with a 30-bit modulus, reversed as `latred lll` reverses
+them, $`\ell = 80`$ was faster than 64 and reduced every basis tried. $`\ell = 96`$ failed in
+most runs at dimension 512 and $`\ell = 128`$ in all of them: the global step met rounding
+coefficients beyond $`2^{53}`$, and latred returned a `Precision` error. BLASter, which does not
+check these coefficients, failed in one of four runs with $`\ell = 96`$. In the order of fplll's
+`latticegen`, with the q-vectors last, $`\ell = 80`$ failed on every basis of dimension 512
+tried, where 64 reduced them all. The default therefore stays 64. `--segment 80` can pay off for
+large q-ary bases in the reversed order. Below dimension 512, larger segments were not faster.
 
 ## Issues found
 

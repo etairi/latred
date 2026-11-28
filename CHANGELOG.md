@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Faster local reductions. The segment kernels keep the transformation in double precision while
+  its entries allow exact updates, update it once per size-reduced column, skip most divisions,
+  and use AVX2 on x86-64 processors that have it. They give the same results as before.
+- `docs/reduction.md` explains when segments larger than 64 help and when they exceed double
+  precision, and that q-ary bases in the layout of fplll's `latticegen`, also those of
+  `generate::qary`, should be reversed before `lll::reduce`: in the given order double precision
+  runs out sooner, and at dimension 1024 with a 30-bit modulus every basis tried failed.
+
 ## 0.1.1 (2026-11-28)
 
 - Faster global steps of the reduction. Exact integer matrix products now run as double-precision
