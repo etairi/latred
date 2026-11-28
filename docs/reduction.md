@@ -52,6 +52,7 @@ input as given.
 | `-L`, `--segment` | 64 | the segment size $`\ell \ge 2`$ |
 | `-d`, `--depth` | 0 | the depth of deep insertions, 0 for LLL |
 | `-j`, `--threads` | 0 | the number of threads, 0 for one per core |
+| `--linalg-threads` | 1 | the threads of the QR decompositions and of the global step's products and solves, 0 for all of them |
 | `--global` | `seysen` | the global step, `seysen` or `size` |
 | `--deep-test` | `strict` | insert when $`\delta R_{ii}^2 > x`$ as in [DPS25, Alg. 4] (`strict`), or when $`x \le \delta R_{ii}^2`$ as in BLASter's code (`non-strict`) |
 | `--weak` | off | skip the final size reduction |
@@ -59,6 +60,7 @@ input as given.
 | `--transform FILE` | none | also write $`\mathbf{U}`$ |
 | `--log FILE` | none | one CSV line per iteration: iteration, wall time, root Hermite factor, slope, potential |
 | `-v`, `--verbose` | off | the number of iterations and the time of each step, as JSON on standard error |
+| `-p`, `--profile` | off | the profile $`(\lg \lVert\mathbf{b}_i^*\rVert)_i`$ of the output, its slope and root Hermite factor, as JSON on standard error |
 
 The library takes the same parameters in `latred::lll::Params`. `reduce_with` also calls a
 function after every iteration with the current profile.
@@ -97,9 +99,9 @@ basis.
 - **Termination is enforced.** A segment whose reduction exceeds a large step budget, a potential
   that stops decreasing, or an iteration limit returns an error. [DPS25, Sec. 5.4] reports runs
   where a local reduction never terminated.
-- **The QR decomposition** is latred's own blocked Householder decomposition, as LAPACK's
-  `dgeqrf`, with faer [faer] for the matrix products. BLASter calls NumPy's `qr`, which uses
-  LAPACK.
+- **The QR decomposition** is faer's [faer] for large bases, and latred's own blocked
+  Householder decomposition, as LAPACK's `dgeqrf`, for small ones and whenever faer reports a
+  rank deficiency (see below). BLASter calls NumPy's `qr`, which uses LAPACK.
 - **Seysen's reduction** computes $`\mathbf{R}_{11}^{-1}\mathbf{R}_{12}`$ with a triangular
   solve. BLASter forms the inverse of $`\mathbf{R}_{11}`$ explicitly.
 
@@ -114,8 +116,19 @@ global steps over the same tree of intervals.
   leaves it out. Midway through reducing a q-ary basis of dimension 1024 with a 30-bit modulus,
   the basis vectors were about $`2^{40}`$ long while some Gram–Schmidt norms were about 1. faer
   returned 0 for a norm whose double-double value is 1.45, and the next global step failed. LAPACK
-  returns an approximate value there, which is what BLASter's iterations need, so latred
-  implements the decomposition itself.
+  returns an approximate value there, which is what BLASter's iterations need. latred therefore
+  repeats the decomposition with its own implementation of LAPACK's algorithm when faer reports a
+  rank below $`n`$.
+- **faer's first matrix product reads the cache sizes of every CPU** from
+  `/sys/devices/system/cpu` on Linux, which took about 70 ms on a 128-core machine. latred uses
+  plain loops for products and triangular solves of up to $`64^3`$ multiply-adds and for the QR
+  decompositions of up to 128 vectors, so that small reductions do not pay this cost.
+- **Parallel dense linear algebra can be much slower on a busy machine.** On a server whose other
+  jobs kept most cores busy, faer's QR decompositions with 8 threads took 4 to 40 times as long
+  as with one, for bases of 144 to 512 vectors. latred therefore runs the dense linear algebra on
+  one thread by default, as BLASter's benchmarks run their BLAS library, and the segments and the
+  integer products on all threads. `--linalg-threads` raises the former, which can pay off on an
+  idle machine.
 - **Size reduction worsens the conditioning.** A size-reduced basis has a much worse conditioned
   R-factor than a Seysen-reduced one [DPS25, Sec. 2.2]. A QR decomposition of the size-reduced
   output in double precision, at dimension 512 with a 30-bit modulus, was too inaccurate to

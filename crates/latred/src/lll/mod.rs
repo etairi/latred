@@ -87,7 +87,9 @@ pub struct Params {
     pub threads: usize,
     /// The number of threads of the dense linear algebra (QR decompositions, and the products
     /// and triangular solves of the global step), at most `threads`, or 0 for all of them.
-    /// Default 0. The segments and the integer products always use all threads.
+    /// Default 1, as BLASter's benchmarks run their BLAS library: on a busy machine, more
+    /// threads made the QR decompositions several times slower. The segments and the integer
+    /// products always use all threads.
     pub linalg_threads: usize,
     /// The global step. Default [`GlobalStep::Seysen`].
     pub global_step: GlobalStep,
@@ -107,7 +109,7 @@ impl Default for Params {
             segment: 64,
             depth: 0,
             threads: 0,
-            linalg_threads: 0,
+            linalg_threads: 1,
             global_step: GlobalStep::Seysen,
             deep_test: DeepTest::Strict,
             size_reduce_output: true,

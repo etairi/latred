@@ -107,7 +107,7 @@ struct LllArgs {
     #[arg(short = 'j', long, default_value_t = 0)]
     threads: usize,
     /// Threads of the QR decompositions and the global step's matrix products, 0 for all.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 1)]
     linalg_threads: usize,
     /// The global step of each iteration.
     #[arg(long, value_enum, default_value_t = Global::Seysen)]
@@ -129,6 +129,10 @@ struct LllArgs {
     /// Print the number of iterations and where the time went, as JSON on standard error.
     #[arg(short, long)]
     verbose: bool,
+    /// Print the profile lg ‖b_i*‖ of the output, its slope and its root Hermite factor, as JSON
+    /// on standard error.
+    #[arg(short, long)]
+    profile: bool,
 }
 
 #[derive(Subcommand)]
@@ -318,6 +322,13 @@ fn run_lll(a: LllArgs) -> Result<(), String> {
             }
         }
         write_basis(Some(path), &u)?;
+    }
+    if a.profile {
+        let profile = latred::stats::profile(&red.basis).map_err(|e| e.to_string())?;
+        eprintln!(
+            "{}",
+            json!({ "profile": profile, "slope": slope(&profile), "rhf": rhf(&profile) })
+        );
     }
     if a.verbose {
         let t = &red.timings;
