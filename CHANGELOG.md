@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 (2026-11-28)
 
 - Faster global steps of the reduction. Exact integer matrix products now run as double-precision
   products of digit matrices. Seysen's reduction runs in parallel and skips the blocks where

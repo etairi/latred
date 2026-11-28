@@ -3,14 +3,14 @@ resolver = "3"
 members = ["crates/latred", "crates/latred-cli"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/etairi/latred"
 
 [workspace.dependencies]
-latred = { path = "crates/latred", version = "0.1.0" }
+latred = { path = "crates/latred", version = "0.1.1" }
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"
