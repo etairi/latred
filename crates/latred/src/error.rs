@@ -19,6 +19,9 @@ pub enum Error {
     Overflow(String),
     /// The basis vectors are not linearly independent.
     NotFullRank,
+    /// The floating-point precision does not suffice to reduce the basis: a non-finite value, a
+    /// rounding coefficient beyond the exact range of doubles, or no progress.
+    Precision(String),
     /// Reading or writing a file failed.
     Io(String),
 }
@@ -36,6 +39,7 @@ impl fmt::Display for Error {
             Error::Shape(m) => write!(f, "dimension mismatch: {m}"),
             Error::Overflow(m) => write!(f, "integer overflow: {m}"),
             Error::NotFullRank => write!(f, "the basis vectors are linearly dependent"),
+            Error::Precision(m) => write!(f, "insufficient floating-point precision: {m}"),
             Error::Io(m) => write!(f, "I/O error: {m}"),
         }
     }

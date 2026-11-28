@@ -22,7 +22,7 @@
 
 mod freivalds;
 mod lll;
-mod modp;
+pub(crate) mod modp;
 mod qary;
 
 pub use freivalds::transform_matches;

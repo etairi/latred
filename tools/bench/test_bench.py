@@ -3,7 +3,7 @@
 import unittest
 
 from common import SETS, latticegen_command, next_prime, parse_range
-from run import parse_blaster_stderr
+from run import parse_blaster_stderr, parse_latred_stderr
 
 # What BLASter prints with -v, from its README at commit a3ce954.
 BLASTER_STDERR = """E[∥b₁∥] ~ 393.44 < 631 (GH: λ₁ ~ 68.77)
@@ -34,6 +34,12 @@ class TestHarness(unittest.TestCase):
         self.assertEqual(next_prime(64), 67)
         self.assertEqual(next_prime(2**16), 65537)
         self.assertEqual(parse_range("0-3,7"), [0, 1, 2, 3, 7])
+
+    def test_latred_output_parsing(self):
+        stderr = 'warning\n{"iterations": 14, "t_qr": 0.5, "t_lll": 0.25, "t_seysen": 0.125, "t_matmul": 1.0, "threads": 4}\n'
+        self.assertEqual(parse_latred_stderr(stderr),
+                         {"iterations": 14, "t_qr": 0.5, "t_lll": 0.25, "t_seysen": 0.125, "t_matmul": 1.0})
+        self.assertEqual(parse_latred_stderr("latred: insufficient precision\n"), {})
 
     def test_blaster_output_parsing(self):
         self.assertEqual(parse_blaster_stderr(BLASTER_STDERR), {

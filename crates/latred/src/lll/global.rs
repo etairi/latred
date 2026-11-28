@@ -1,0 +1,418 @@
+//! The global steps on the whole R-factor: Seysen's reduction \[DPS25, Alg. 1\] and size reduction
+//! with matrix operations \[DPS25, App. A\].
+//!
+//! Both run without recursion over the same tree of intervals as BLASter's
+//! `src/blaster/size_reduction.py`. The R-factor is a column-major [`Mat`]. The transformation
+//! $`\mathbf{W}`$ is an upper unitriangular $`n \times n`$ integer matrix stored column by
+//! column, so that column $`c`$, the coefficients of the new basis vector $`c`$, is contiguous.
+//! Both functions overwrite every entry of $`\mathbf{W}`$ above the diagonal and leave the
+//! others, which the caller sets to the identity once.
+
+use faer::linalg::matmul::matmul;
+use faer::linalg::triangular_solve::solve_upper_triangular_in_place;
+use faer::reborrow::{Reborrow, ReborrowMut};
+use faer::{Accum, Mat, MatMut, MatRef, Par};
+use rayon::prelude::*;
+
+use crate::intmul::{fits, max_abs, overflow};
+use crate::{Error, Result};
+
+/// $`2^{53}`$: integers up to this size are exact in a double.
+const EXACT: f64 = 9_007_199_254_740_992.0;
+
+/// The intervals of the iterative reductions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ranges {
+    /// Indices $`i`$ such that $`i + 1`$ is reduced with respect to $`i`$.
+    pub base: Vec<usize>,
+    /// Triples $`(i, j, k)`$ such that $`[j, k)`$ is reduced with respect to $`[i, j)`$, children
+    /// before their parents.
+    pub ranges: Vec<(usize, usize, usize)>,
+}
+
+/// The intervals for order `n`, as BLASter's `__reduction_ranges`: level $`t`$ of the tree splits
+/// $`[0, n)`$ at $`\lfloor n c / 2^t \rfloor`$. Every pair $`i < j`$ is either a base case with
+/// $`j = i + 1`$ or lies across exactly one triple, $`i \in [u, v)`$ and $`j \in [v, w)`$.
+pub(crate) fn reduction_ranges(n: usize) -> Ranges {
+    let (mut shift, mut parts) = (1u32, 1usize);
+    let (mut base, mut ranges) = (Vec::new(), Vec::new());
+    while parts < n {
+        let (mut left_bound, mut left) = (0usize, 0usize);
+        for _ in 0..parts {
+            let right_bound = left_bound + 2 * n;
+            let mid = (left_bound + n) >> shift;
+            let right = right_bound >> shift;
+            if right > left + 1 {
+                if right == left + 2 {
+                    base.push(left);
+                } else {
+                    ranges.push((left, mid, right));
+                }
+            }
+            left_bound = right_bound;
+            left = right;
+        }
+        parts *= 2;
+        shift += 1;
+    }
+    ranges.reverse();
+    Ranges { base, ranges }
+}
+
+/// For Babai's nearest plane on order `m`: at index $`j`$, the triple $`(i, j, k)`$ whose
+/// reduction is propagated once the coefficients of $`[j, k)`$ are known, or `None` when $`j`$
+/// only propagates to $`j - 1`$.
+fn babai_ranges(m: usize) -> Vec<Option<(usize, usize)>> {
+    let mut around = vec![None; m];
+    for (i, j, k) in reduction_ranges(m).ranges {
+        around[j] = Some((i, k));
+    }
+    around
+}
+
+/// Rounds a coefficient half to even, as NumPy's `rint` and Python's `round` do, and checks
+/// that it is exact as a double.
+#[inline]
+fn round_coefficient(x: f64) -> Result<f64> {
+    let y = x.round_ties_even();
+    if y.is_finite() && y.abs() <= EXACT {
+        Ok(y)
+    } else {
+        Err(Error::Precision(format!(
+            "a rounding coefficient of the global step is {x:e}, beyond the exact range of doubles"
+        )))
+    }
+}
+
+/// The block of `w` (column-major, order `n`) with rows `r0..r0 + nr` and columns
+/// `c0..c0 + nc`, as doubles, which must be exact.
+fn block_to_f64(
+    w: &[i64],
+    n: usize,
+    r0: usize,
+    c0: usize,
+    nr: usize,
+    nc: usize,
+) -> Result<Mat<f64>> {
+    let big = (0..nc).any(|b| {
+        w[(c0 + b) * n + r0..(c0 + b) * n + r0 + nr]
+            .iter()
+            .any(|x| x.unsigned_abs() > 1 << 53)
+    });
+    if big {
+        return Err(Error::Precision(
+            "an entry of the global transformation exceeds 2^53".into(),
+        ));
+    }
+    Ok(Mat::from_fn(nr, nc, |a, b| w[(c0 + b) * n + r0 + a] as f64))
+}
+
+/// Writes the integers `x` into the block of `w` with rows from `r0` and columns from `c0`.
+fn store_block(w: &mut [i64], n: usize, r0: usize, c0: usize, x: MatRef<'_, f64>) {
+    for b in 0..x.ncols() {
+        let col = &mut w[(c0 + b) * n + r0..(c0 + b) * n + r0 + x.nrows()];
+        for (a, v) in col.iter_mut().enumerate() {
+            *v = x[(a, b)] as i64;
+        }
+    }
+}
+
+/// The base cases: $`\mathbf{b}_{i+1} \gets \mathbf{b}_{i+1} - \lfloor R_{i,i+1} / R_{ii} \rceil
+/// \mathbf{b}_i`$.
+fn base_cases(r: &mut Mat<f64>, w: &mut [i64], base: &[usize]) -> Result<()> {
+    let n = r.nrows();
+    for &i in base {
+        let u = round_coefficient(-(r[(i, i + 1)] / r[(i, i)]))?;
+        w[(i + 1) * n + i] = u as i64;
+        r[(i, i + 1)] += r[(i, i)] * u;
+    }
+    Ok(())
+}
+
+/// $`\mathbf{W}_{12} \gets \mathbf{W}_{11} \mathbf{W}_{12}`$ in place, for the blocks of the
+/// triple $`(i, j, k)`$, column by column and with overflow checks.
+fn mul_w11_in_place(w: &mut [i64], n: usize, i: usize, j: usize, k: usize) -> Result<()> {
+    let m = j - i;
+    if m < 2 {
+        return Ok(());
+    }
+    let (left, right) = w.split_at_mut(j * n);
+    let left = &*left;
+    let u_col = |t: usize| &left[(i + t) * n + i..(i + t) * n + i + t];
+    let u_max = (1..m).map(|t| max_abs(u_col(t))).max().unwrap_or(0);
+    if u_max == 0 {
+        return Ok(());
+    }
+    right[..(k - j) * n].par_chunks_mut(n).try_for_each(|col| {
+        let y = &mut col[i..j];
+        let y_max = max_abs(y);
+        if y_max == 0 {
+            return Ok(());
+        }
+        // Step t adds column t of W11 times the old y_t to y_0, ..., y_{t-1}, which keeps every
+        // partial sum below y_max + (m - 1) u_max y_max.
+        let exact = fits(u_max, y_max, m, y_max);
+        for t in 1..m {
+            let yt = y[t];
+            if yt == 0 {
+                continue;
+            }
+            let (head, _) = y.split_at_mut(t);
+            if exact {
+                for (a, &b) in head.iter_mut().zip(u_col(t)) {
+                    *a = a.wrapping_add(b.wrapping_mul(yt));
+                }
+            } else {
+                for (a, &b) in head.iter_mut().zip(u_col(t)) {
+                    *a = b
+                        .checked_mul(yt)
+                        .and_then(|p| a.checked_add(p))
+                        .ok_or_else(|| overflow("an entry of the global transformation"))?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Seysen-reduces the R-factor `r` in place \[DPS25, Alg. 1\] and writes the transformation into
+/// `w`, so that the new `r` is the old one times $`\mathbf{W}`$.
+pub(crate) fn seysen(r: &mut Mat<f64>, w: &mut [i64], ranges: &Ranges, par: Par) -> Result<()> {
+    let n = r.nrows();
+    base_cases(r, w, &ranges.base)?;
+    for &(i, j, k) in &ranges.ranges {
+        let (m1, m2) = (j - i, k - j);
+        // S12' = R12 U22.
+        let u22 = block_to_f64(w, n, j, j, m2, m2)?;
+        let mut s12 = Mat::<f64>::zeros(m1, m2);
+        matmul(
+            s12.as_mut(),
+            Accum::Replace,
+            r.as_ref().submatrix(i, j, m1, m2),
+            u22.as_ref(),
+            1.0,
+            par,
+        );
+        // U12' = round(-S11^-1 S12'), with a triangular solve.
+        let s11 = r.as_ref().submatrix(i, i, m1, m1);
+        let mut x = s12.clone();
+        solve_upper_triangular_in_place(s11, x.as_mut(), par);
+        for b in 0..m2 {
+            for a in 0..m1 {
+                x[(a, b)] = round_coefficient(-x[(a, b)])?;
+            }
+        }
+        // S12 = S12' + S11 U12'.
+        matmul(s12.as_mut(), Accum::Add, s11, x.as_ref(), 1.0, par);
+        r.as_mut()
+            .submatrix_mut(i, j, m1, m2)
+            .copy_from(s12.as_ref());
+        // U12 = U11 U12'.
+        store_block(w, n, i, j, x.as_ref());
+        mul_w11_in_place(w, n, i, j, k)?;
+    }
+    Ok(())
+}
+
+/// Size-reduces the R-factor `r` in place \[DPS25, App. A\] and writes the transformation into
+/// `w`, so that afterwards $`|R_{ij}| \le |R_{ii}|/2`$ up to rounding for all $`i < j`$.
+pub(crate) fn size_reduce(
+    r: &mut Mat<f64>,
+    w: &mut [i64],
+    ranges: &Ranges,
+    par: Par,
+) -> Result<()> {
+    let n = r.nrows();
+    base_cases(r, w, &ranges.base)?;
+    for &(i, j, k) in &ranges.ranges {
+        let (m1, m2) = (j - i, k - j);
+        // T = R12 U22.
+        let u22 = block_to_f64(w, n, j, j, m2, m2)?;
+        let mut t = Mat::<f64>::zeros(m1, m2);
+        matmul(
+            t.as_mut(),
+            Accum::Replace,
+            r.as_ref().submatrix(i, j, m1, m2),
+            u22.as_ref(),
+            1.0,
+            par,
+        );
+        // U12', S12 = NearestPlane(S11, T).
+        let mut u12 = Mat::<f64>::zeros(m1, m2);
+        nearest_plane(
+            r.as_ref().submatrix(i, i, m1, m1),
+            t.as_mut(),
+            u12.as_mut(),
+            par,
+        )?;
+        r.as_mut().submatrix_mut(i, j, m1, m2).copy_from(t.as_ref());
+        // U12 = U11 U12'.
+        store_block(w, n, i, j, u12.as_ref());
+        mul_w11_in_place(w, n, i, j, k)?;
+    }
+    Ok(())
+}
+
+/// Babai's nearest plane algorithm on all columns of `t` at once \[DPS25, Alg. 6\], iteratively:
+/// writes integer coefficients into `u` such that $`\mathbf{T} + \mathbf{R}\mathbf{U}`$ is in
+/// the fundamental domain, $`|(\mathbf{T} + \mathbf{R}\mathbf{U})_{ij}| \le |R_{ii}|/2`$, and
+/// replaces `t` by it.
+fn nearest_plane(
+    rr: MatRef<'_, f64>,
+    mut t: MatMut<'_, f64>,
+    mut u: MatMut<'_, f64>,
+    par: Par,
+) -> Result<()> {
+    let (m, p) = (rr.nrows(), t.ncols());
+    let around = babai_ranges(m);
+    for jj in (0..m).rev() {
+        // Coordinate jj of every target is final once the coefficients after jj are applied.
+        let rjj = rr[(jj, jj)];
+        let inv = 1.0 / rjj;
+        for c in 0..p {
+            let y = round_coefficient(-(inv * t[(jj, c)]))?;
+            u[(jj, c)] = y;
+            t[(jj, c)] += rjj * y;
+        }
+        if jj == 0 {
+            break;
+        }
+        match around[jj] {
+            None => {
+                let rj = rr[(jj - 1, jj)];
+                for c in 0..p {
+                    t[(jj - 1, c)] += rj * u[(jj, c)];
+                }
+            }
+            Some((ii, kk)) => matmul(
+                t.rb_mut().submatrix_mut(ii, 0, jj - ii, p),
+                Accum::Add,
+                rr.submatrix(ii, jj, jj - ii, kk - jj),
+                u.rb().submatrix(jj, 0, kk - jj, p),
+                1.0,
+                par,
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Whether the R-factor satisfies Lovász' condition $`\delta R_{ii}^2 \le R_{i,i+1}^2 +
+/// R_{i+1,i+1}^2`$ at every $`i`$, Equation (1) of \[DPS25\].
+pub(crate) fn is_weakly_reduced(r: MatRef<'_, f64>, delta: f64) -> bool {
+    (0..r.nrows().saturating_sub(1)).all(|i| {
+        let (a, b, c) = (r[(i, i)], r[(i, i + 1)], r[(i + 1, i + 1)]);
+        delta * a * a <= b * b + c * c
+    })
+}
+
+/// The largest $`|R_{ij} / R_{ii}| = |\mu_{ji}|`$ over $`i < j`$.
+pub(crate) fn max_mu(r: MatRef<'_, f64>) -> f64 {
+    let n = r.nrows();
+    let inv: Vec<f64> = (0..n).map(|i| 1.0 / r[(i, i)].abs()).collect();
+    let mut m = 0.0f64;
+    for j in 1..n {
+        for (i, &s) in inv.iter().enumerate().take(j) {
+            m = m.max((r[(i, j)] * s).abs());
+        }
+    }
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_cover_every_pair_once() {
+        for n in 1..200 {
+            let rg = reduction_ranges(n);
+            let mut count = vec![0u32; n * n];
+            for &i in &rg.base {
+                count[i * n + i + 1] += 1;
+            }
+            for &(u, v, w) in &rg.ranges {
+                assert!(
+                    u < v && v < w && w <= n,
+                    "n = {n}: bad triple ({u}, {v}, {w})"
+                );
+                for i in u..v {
+                    for j in v..w {
+                        count[i * n + j] += 1;
+                    }
+                }
+            }
+            for i in 0..n {
+                for j in i + 1..n {
+                    assert_eq!(count[i * n + j], 1, "n = {n}: pair ({i}, {j})");
+                }
+            }
+            // Children come before their parents.
+            for (pos, &(u, _, w)) in rg.ranges.iter().enumerate() {
+                for &(u2, _, w2) in &rg.ranges[pos + 1..] {
+                    assert!(
+                        !(u <= u2 && w2 <= w && (u, w) != (u2, w2)),
+                        "n = {n}: order"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_ranges_match_blaster() {
+        // From BLASter's __reduction_ranges(n) in Python.
+        assert_eq!(
+            reduction_ranges(4),
+            Ranges {
+                base: vec![0, 2],
+                ranges: vec![(0, 2, 4)]
+            }
+        );
+        assert_eq!(
+            reduction_ranges(5),
+            Ranges {
+                base: vec![0, 3],
+                ranges: vec![(2, 3, 5), (0, 2, 5)]
+            }
+        );
+        assert_eq!(
+            reduction_ranges(7),
+            Ranges {
+                base: vec![1, 3, 5],
+                ranges: vec![(3, 5, 7), (0, 1, 3), (0, 3, 7)]
+            }
+        );
+        assert_eq!(
+            reduction_ranges(12),
+            Ranges {
+                base: vec![1, 4, 7, 10],
+                ranges: vec![
+                    (9, 10, 12),
+                    (6, 7, 9),
+                    (3, 4, 6),
+                    (0, 1, 3),
+                    (6, 9, 12),
+                    (0, 3, 6),
+                    (0, 6, 12)
+                ]
+            }
+        );
+    }
+
+    #[test]
+    #[ignore = "writes the ranges for n < 300 to RANGES_OUT, to compare with BLASter's Python"]
+    fn dump_ranges() {
+        let all: Vec<String> = (1..300)
+            .map(|n| {
+                let r = reduction_ranges(n);
+                format!("({:?}, {:?})", r.base, r.ranges)
+            })
+            .collect();
+        std::fs::write(
+            std::env::var("RANGES_OUT").unwrap(),
+            format!("[{}]", all.join(", ")),
+        )
+        .unwrap();
+    }
+}

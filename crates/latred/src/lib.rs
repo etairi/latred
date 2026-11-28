@@ -1,6 +1,7 @@
 //! latred is a library for lattice basis reduction.
 //!
-//! This release contains the foundations that the reduction algorithms are built and tested on:
+//! [`lll::reduce`] LLL-reduces a basis with the segmented algorithm of BLASter, optionally with
+//! deep insertions. Around it are
 //!
 //! - [`IntMatrix`], an integer matrix whose rows are the basis vectors, as in fplll, NTL and Sage,
 //! - reading and writing bases in fplll's text format ([`io`]),
@@ -14,7 +15,9 @@ pub mod dd;
 mod error;
 pub mod generate;
 pub mod gso;
+mod intmul;
 pub mod io;
+pub mod lll;
 mod matrix;
 pub mod reference;
 pub mod rng;

@@ -118,6 +118,55 @@ pub fn det_mod(m: &IntMatrix, p: u64) -> u64 {
     det
 }
 
+/// The rank of `m` modulo the prime $`p < 2^{31}`$, by Gaussian elimination. It is at most the
+/// rank over the rationals, with equality unless $`p`$ divides every maximal nonzero minor.
+pub(crate) fn rank_mod(m: &IntMatrix, p: u64) -> usize {
+    assert!(p < (1 << 31), "rank_mod needs p < 2^31");
+    let (n, d) = (m.nrows(), m.ncols());
+    let mut a: Vec<u64> = m
+        .as_slice()
+        .iter()
+        .map(|&x| x.rem_euclid(p as i64) as u64)
+        .collect();
+    let pow = |mut b: u64, mut e: u64| {
+        let mut r = 1u64;
+        while e > 0 {
+            if e & 1 == 1 {
+                r = r * b % p;
+            }
+            b = b * b % p;
+            e >>= 1;
+        }
+        r
+    };
+    let mut rank = 0;
+    for c in 0..d {
+        if rank == n {
+            break;
+        }
+        let Some(piv) = (rank..n).find(|&r| a[r * d + c] != 0) else {
+            continue;
+        };
+        for j in 0..d {
+            a.swap(rank * d + j, piv * d + j);
+        }
+        let inv = pow(a[rank * d + c], p - 2);
+        let (top, rest) = a.split_at_mut((rank + 1) * d);
+        let pivot_row = &top[rank * d..];
+        for row in rest.chunks_mut(d) {
+            let f = row[c] * inv % p;
+            if f != 0 {
+                let g = p - f;
+                for j in c..d {
+                    row[j] = (row[j] + g * pivot_row[j]) % p;
+                }
+            }
+        }
+        rank += 1;
+    }
+    rank
+}
+
 /// `Some(s)` if $`\det \mathbf{U} \equiv s \pmod p`$ with the same $`s \in \{1, -1\}`$ for `primes`
 /// random primes $`p`$, drawn independently and uniformly from the primes in
 /// $`[2^{30}, 2^{31})`$, and `None` otherwise.

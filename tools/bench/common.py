@@ -114,7 +114,12 @@ def machine_tag():
 
 
 def git_commit():
+    """The latred commit, with -dirty for uncommitted changes. A copy that is not a git checkout
+    gives the content of its REVISION file, written when the copy was made."""
     commit = _run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"])
+    if not commit:
+        rev = ROOT / "REVISION"
+        return rev.read_text().strip() if rev.exists() else ""
     dirty = _run(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"])
     return commit + ("-dirty" if dirty else "")
 

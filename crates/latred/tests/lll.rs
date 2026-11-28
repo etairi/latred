@@ -1,0 +1,255 @@
+//! Tests of the LLL reduction, every output checked by the independent verifier.
+
+use latred::generate::{qary, scramble};
+use latred::lll::{DeepTest, GlobalStep, Params, Reduction, reduce, reduce_with};
+use latred::stats::{profile, slope};
+use latred::verify::{VerifyOptions, verify};
+use latred::{Error, IntMatrix, reference};
+
+/// The smallest prime above 2^(n/8), at least 11, as in the instance set S1.
+fn s1_prime(n: usize) -> i64 {
+    let lo = (2f64.powf(n as f64 / 8.0).floor() as i64 + 1).max(11);
+    (lo..)
+        .find(|&q| (2..).take_while(|d| d * d <= q).all(|d| q % d != 0))
+        .unwrap()
+}
+
+/// A q-ary basis with the q-vectors first, as BLASter reads latticegen's files.
+fn qary_reversed(n: usize, q: i64, seed: u64) -> IntMatrix {
+    let mut b = qary(n, n / 2, q, seed).unwrap();
+    b.reverse_rows();
+    b
+}
+
+fn params() -> Params {
+    Params::default()
+}
+
+/// Reduces `b`, checks the result with the verifier and returns it.
+fn reduce_checked(b: &IntMatrix, p: &Params) -> Reduction {
+    let red = reduce(b, p).unwrap_or_else(|e| panic!("{} x {}: {e}", b.nrows(), b.ncols()));
+    assert_eq!(
+        red.transform.mul(b).unwrap(),
+        red.basis,
+        "output is not U times input"
+    );
+    let v = verify(
+        b,
+        &red.basis,
+        Some(&red.transform),
+        &VerifyOptions::default(),
+    )
+    .unwrap();
+    assert!(v.lattice.is_verified(), "{:?}", v.lattice);
+    if p.size_reduce_output {
+        assert!(v.lll.lll_reduced(), "n = {}: {:?}", b.nrows(), v.lll);
+    } else {
+        assert!(v.lll.weakly_reduced, "n = {}: {:?}", b.nrows(), v.lll);
+    }
+    red
+}
+
+#[test]
+fn reduces_qary_lattices_in_both_orders() {
+    for n in [2, 3, 5, 17, 40, 64, 65, 100] {
+        let q = s1_prime(n);
+        for seed in 0..2 {
+            reduce_checked(&qary_reversed(n, q, seed), &params());
+            reduce_checked(&qary(n, n / 2, q, seed).unwrap(), &params());
+        }
+    }
+}
+
+#[test]
+fn small_segments_and_odd_sizes() {
+    for (n, segment) in [(40, 2), (40, 3), (41, 8), (63, 16), (70, 64), (30, 100)] {
+        let mut p = params();
+        p.segment = segment;
+        reduce_checked(&qary_reversed(n, s1_prime(n.max(60)), 7), &p);
+    }
+}
+
+#[test]
+fn deep_lll_both_tests() {
+    for n in [10, 40, 80] {
+        let b = qary_reversed(n, s1_prime(n), 3);
+        for test in [DeepTest::Strict, DeepTest::NonStrict] {
+            let mut p = params();
+            p.depth = 4;
+            p.deep_test = test;
+            reduce_checked(&b, &p);
+        }
+    }
+}
+
+#[test]
+fn deep_insertions_improve_the_slope_on_average() {
+    let (mut plain, mut deep) = (0.0, 0.0);
+    for seed in 0..4 {
+        let b = qary_reversed(80, s1_prime(80), seed);
+        let mut p = params();
+        plain += slope(&profile(&reduce_checked(&b, &p).basis).unwrap());
+        p.depth = 4;
+        deep += slope(&profile(&reduce_checked(&b, &p).basis).unwrap());
+    }
+    // The slopes are negative: deep-LLL flattens the profile.
+    assert!(deep > plain, "deep-LLL {deep} against LLL {plain}");
+}
+
+#[test]
+fn size_reduction_as_the_global_step() {
+    for n in [5, 40, 100] {
+        let mut p = params();
+        p.global_step = GlobalStep::SizeReduction;
+        reduce_checked(&qary_reversed(n, s1_prime(n), 1), &p);
+    }
+}
+
+#[test]
+fn weakly_reduced_output_without_the_final_size_reduction() {
+    let mut p = params();
+    p.size_reduce_output = false;
+    for n in [40, 100] {
+        reduce_checked(&qary_reversed(n, s1_prime(n), 2), &p);
+    }
+}
+
+#[test]
+fn other_deltas() {
+    for delta in [0.3, 0.75, 0.999] {
+        let mut p = params();
+        p.delta = delta;
+        let red = reduce(&qary_reversed(60, s1_prime(60), 5), &p).unwrap();
+        let mut opts = VerifyOptions::default();
+        opts.conditions.delta = delta;
+        let b = qary_reversed(60, s1_prime(60), 5);
+        let v = verify(&b, &red.basis, Some(&red.transform), &opts).unwrap();
+        assert!(
+            v.lattice.is_verified() && v.lll.lll_reduced(),
+            "delta {delta}: {:?}",
+            v.lll
+        );
+    }
+}
+
+#[test]
+fn scrambled_bases_and_the_reference_lll() {
+    for (n, seed) in [(8, 1), (12, 2), (20, 3), (30, 4)] {
+        let (b, _) = scramble(&qary_reversed(n, 1009, seed), 4 * n, 3, seed).unwrap();
+        let red = reduce_checked(&b, &params());
+        let (refb, refu) = reference::lll(&b, 99, 100).unwrap();
+        let v = verify(&b, &refb, Some(&refu), &VerifyOptions::default()).unwrap();
+        assert!(v.lattice.is_verified() && v.lll.lll_reduced());
+        // Both are 0.99-LLL-reduced bases of the same lattice, so their first vectors are within
+        // the LLL bound of each other, far below this factor in practice.
+        let norm = |m: &IntMatrix| {
+            m.row(0)
+                .iter()
+                .map(|&x| (x as f64).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        };
+        let ratio = norm(&red.basis) / norm(&refb);
+        assert!((0.25..4.0).contains(&ratio), "n = {n}: ratio {ratio}");
+    }
+}
+
+#[test]
+fn thread_counts_and_determinism() {
+    let b = qary_reversed(130, s1_prime(130), 9);
+    for threads in [1, 3] {
+        let mut p = params();
+        p.threads = threads;
+        p.segment = 32;
+        let first = reduce_checked(&b, &p);
+        let again = reduce(&b, &p).unwrap();
+        assert_eq!(first.basis, again.basis, "{threads} threads");
+        assert_eq!(first.transform, again.transform, "{threads} threads");
+    }
+}
+
+#[test]
+fn iteration_callback_sees_a_decreasing_potential() {
+    let b = qary_reversed(100, s1_prime(100), 4);
+    let mut seen = Vec::new();
+    let red = reduce_with(&b, &params(), |it| {
+        let n = it.profile.len();
+        let pot: f64 = it
+            .profile
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (n - i) as f64 * p)
+            .sum();
+        seen.push((it.index, pot));
+    })
+    .unwrap();
+    assert_eq!(seen.len(), red.iterations);
+    assert!(
+        seen.iter()
+            .enumerate()
+            .all(|(i, &(index, _))| index == i + 1)
+    );
+    assert!(seen.windows(2).all(|w| w[1].1 <= w[0].1 + 1e-6), "{seen:?}");
+}
+
+#[test]
+fn trivial_and_invalid_inputs() {
+    // One vector, and an already reduced basis.
+    let one = IntMatrix::from_rows(&[[3, 4]]).unwrap();
+    let red = reduce(&one, &params()).unwrap();
+    assert_eq!((red.basis, red.transform), (one, IntMatrix::identity(1)));
+    let id = IntMatrix::identity(5);
+    let red = reduce(&id, &params()).unwrap();
+    assert_eq!(red.basis, id);
+    // Dependent rows, a zero vector and more vectors than coordinates.
+    let dep = IntMatrix::from_rows(&[[1, 2, 3], [2, 4, 6], [0, 1, 1]]).unwrap();
+    assert_eq!(reduce(&dep, &params()).unwrap_err(), Error::NotFullRank);
+    // Independent (determinant 1), but equal rows in double precision.
+    let big = 1i64 << 62;
+    let close = IntMatrix::from_rows(&[[big, 1], [big - 1, 1]]).unwrap();
+    assert!(matches!(
+        reduce(&close, &params()),
+        Err(Error::Precision(_))
+    ));
+    let zero = IntMatrix::from_rows(&[[0, 0]]).unwrap();
+    assert_eq!(reduce(&zero, &params()).unwrap_err(), Error::NotFullRank);
+    let wide = IntMatrix::from_rows(&[[1, 0], [0, 1], [1, 1]]).unwrap();
+    assert_eq!(reduce(&wide, &params()).unwrap_err(), Error::NotFullRank);
+    // Parameters out of range.
+    for (delta, segment) in [(0.25, 64), (1.0, 64), (f64::NAN, 64), (0.99, 1)] {
+        let mut p = params();
+        p.delta = delta;
+        p.segment = segment;
+        assert!(matches!(reduce(&id, &p), Err(Error::Shape(_))));
+    }
+}
+
+#[test]
+fn huge_entries_fail_cleanly_or_verify() {
+    // Entries near 2^62: double precision cannot represent the R-factor exactly, and the
+    // transformations may overflow. Either the result verifies or an error is returned.
+    let big = 1i64 << 62;
+    let cases = [
+        IntMatrix::from_rows(&[[big, 1], [big - 1, 1]]).unwrap(),
+        IntMatrix::from_rows(&[[big, 0, 0], [big - 3, 1, 0], [big - 5, 0, 1]]).unwrap(),
+        IntMatrix::from_rows(&[[1, big], [0, 1]]).unwrap(),
+    ];
+    for b in &cases {
+        match reduce(b, &params()) {
+            Ok(red) => {
+                assert_eq!(red.transform.mul(b).unwrap(), red.basis);
+                let v = verify(
+                    b,
+                    &red.basis,
+                    Some(&red.transform),
+                    &VerifyOptions::default(),
+                )
+                .unwrap();
+                assert!(v.lattice.is_verified(), "{b:?}: {:?}", v.lattice);
+                assert!(v.lll.lll_reduced(), "{b:?}: {:?}", v.lll);
+            }
+            Err(Error::Overflow(_) | Error::Precision(_)) => {}
+            Err(e) => panic!("{b:?}: unexpected error {e}"),
+        }
+    }
+}

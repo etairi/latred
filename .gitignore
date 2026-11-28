@@ -5,6 +5,9 @@
 /notes/
 /bench/
 
+# The commit of a copy that is not a git checkout, see tools/bench/common.py
+/REVISION
+
 # Profiling output
 perf.data
 perf.data.old

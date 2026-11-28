@@ -10,6 +10,9 @@ How the tools are called:
   as in [DPS25, Fig. 6], since flatter returns those bases unchanged by default.
 - blaster: `python src/app.py -i FILE -o OUT -j threads -v`, its defaults (Seysen's reduction,
   segments of 64), with the BLAS thread variables set to --blas-threads. The paper's runs used 1.
+  With --depth, deep-LLL of that depth (`--depth D`).
+- latred: `latred lll FILE -o OUT -j threads -v`, its defaults (Seysen's reduction, segments of 64,
+  a final size reduction), with `--depth D` for deep-LLL and --extra for other options.
 
 Wall time is measured around the process, user and system time and peak memory come from wait4.
 Every output is checked with `latred verify` against its input. Rows are appended as soon as an
@@ -26,6 +29,7 @@ import os
 import platform
 import queue
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -64,8 +68,25 @@ def parse_blaster_stderr(text):
     return out
 
 
-def tool_command(tool, inst, out, n, threads):
+def parse_latred_stderr(text):
+    """The iteration count and time breakdown that `latred lll -v` prints as its last JSON line."""
+    for line in reversed(text.strip().splitlines()):
+        try:
+            v = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(v, dict) and "iterations" in v:
+            return {k: v[k] for k in ("iterations", "t_qr", "t_lll", "t_seysen", "t_matmul") if k in v}
+    return {}
+
+
+def tool_command(tool, inst, out, n, threads, depth=0, extra=()):
     """(command, whether the output is the command's stdout, note)."""
+    if tool == "latred":
+        cmd = [str(LATRED), "lll", str(inst), "-o", str(out), "-j", str(threads), "-v"]
+        if depth:
+            cmd += ["--depth", str(depth)]
+        return cmd + list(extra), False, " ".join(extra)
     if tool == "fplll":
         return [str(OPT / "bin" / "fplll"), str(inst)], True, ""
     if tool == "flatter":
@@ -75,8 +96,11 @@ def tool_command(tool, inst, out, n, threads):
             note = "alpha 0.043 as in [DPS25, Fig. 6]"
         return cmd + [str(inst), str(out)], False, note
     if tool == "blaster":
-        return [str(BLASTER / "venv" / "bin" / "python"), str(BLASTER / "src" / "app.py"),
-                "-i", str(inst), "-o", str(out), "-j", str(threads), "-v"], False, ""
+        cmd = [str(BLASTER / "venv" / "bin" / "python"), str(BLASTER / "src" / "app.py"),
+               "-i", str(inst), "-o", str(out), "-j", str(threads), "-v"]
+        if depth:
+            cmd += ["--depth", str(depth)]
+        return cmd + list(extra), False, " ".join(extra)
     raise ValueError(tool)
 
 
@@ -138,9 +162,12 @@ def verify(latred, inst, out, cpus):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--set", required=True, choices=sorted(SETS))
-    ap.add_argument("--tool", required=True, choices=["fplll", "flatter", "blaster"])
+    ap.add_argument("--tool", required=True, choices=["fplll", "flatter", "blaster", "latred"])
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--blas-threads", type=int, help="BLASter only, default: --threads")
+    ap.add_argument("--depth", type=int, default=0, help="BLASter and latred: deep-LLL depth")
+    ap.add_argument("--extra", default="", help="BLASter and latred: more options for the tool")
+    ap.add_argument("--tag", default="", help="appended to the configuration name, for --extra")
     ap.add_argument("--dims", help="comma-separated subset of the dimensions")
     ap.add_argument("--seeds", default=f"{SEEDS[0]}-{SEEDS[-1]}")
     ap.add_argument("--jobs", type=int, default=1, help="instances run at the same time")
@@ -157,7 +184,11 @@ def main():
         sys.exit(f"{args.latred} not found: build it with cargo build --release -p latred-cli")
     threads = 1 if args.tool == "fplll" else args.threads
     blas = args.blas_threads if args.blas_threads is not None else threads
-    config = f"{args.tool}-t{threads}" + (f"-b{blas}" if args.tool == "blaster" else "")
+    config = (f"{args.tool}-t{threads}" + (f"-b{blas}" if args.tool == "blaster" else "")
+              + (f"-d{args.depth}" if args.depth else "") + (f"-{args.tag}" if args.tag else ""))
+    if (args.depth or args.extra) and args.tool not in ("blaster", "latred"):
+        sys.exit("--depth and --extra are for BLASter and latred")
+    extra = shlex.split(args.extra)
     dims = set(parse_range(args.dims)) if args.dims else None
     tasks = [(n, q, s) for n, q in SETS[args.set] if dims is None or n in dims
              for s in parse_range(args.seeds)]
@@ -180,7 +211,8 @@ def main():
 
     info, ver, commit = machine(), versions(), git_commit()
     tool_version = {"fplll": ver.get("fplll", ""), "flatter": ver.get("flatter", ""),
-                    "blaster": f"{ver.get('BLASter', '')}, NumPy BLAS {ver.get('NumPy BLAS', '')}"}[args.tool]
+                    "blaster": f"{ver.get('BLASter', '')}, NumPy BLAS {ver.get('NumPy BLAS', '')}",
+                    "latred": commit}[args.tool]
     out_dir = OUTPUTS / args.set / config
     out_dir.mkdir(parents=True, exist_ok=True)
     lock = threading.Lock()
@@ -194,7 +226,7 @@ def main():
         n, q, seed = task
         inst = instance_path(args.set, n, q, seed)
         out = out_dir / inst.name
-        cmd, to_stdout, note = tool_command(args.tool, inst, out, n, threads)
+        cmd, to_stdout, note = tool_command(args.tool, inst, out, n, threads, args.depth, extra)
         slot = slots.get()
         try:
             res = run_process(cmd, out if to_stdout else None, tool_env(args.tool, threads, blas),
@@ -211,6 +243,8 @@ def main():
         row.update({k: res[k] for k in ("exit_code", "wall_s", "user_s", "sys_s", "maxrss_mb")})
         if args.tool == "blaster":
             row.update(parse_blaster_stderr(res["stderr"]))
+        elif args.tool == "latred":
+            row.update(parse_latred_stderr(res["stderr"]))
         if res["timed_out"]:
             row["status"] = "timeout"
         elif res["exit_code"] != 0 or not out.exists():
