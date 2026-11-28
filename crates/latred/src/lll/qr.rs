@@ -9,15 +9,18 @@
 //! $`n`$, the decomposition is therefore repeated with latred's own implementation of LAPACK's
 //! `dgeqrf`: each panel of [`BLOCK`] columns is factored column by column, and its reflectors are
 //! applied to the remaining columns at once in the compact WY form
-//! $`\mathbf{I} - \mathbf{V}\mathbf{T}\mathbf{V}^T`$. Small bases use that implementation
-//! directly, which avoids faer's fixed costs, see [`dense`](super::dense).
+//! $`\mathbf{I} - \mathbf{V}\mathbf{T}\mathbf{V}^T`$, in parallel over blocks of columns. Small
+//! bases use that implementation directly, which avoids faer's fixed costs (see
+//! [`dense`](super::dense)), and so do large ones on several threads, where its coarse-grained
+//! parallelism makes it faster than faer's sequential decomposition.
 
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::qr::no_pivoting::factor::{
     qr_in_place, qr_in_place_scratch, recommended_block_size,
 };
 use faer::reborrow::{Reborrow, ReborrowMut};
-use faer::{Accum, Mat, Par};
+use faer::{Accum, Mat, MatMut, Par};
+use rayon::prelude::*;
 
 use super::dense::matmul;
 use crate::{Error, Result};
@@ -26,6 +29,10 @@ use crate::{Error, Result};
 const BLOCK: usize = 32;
 /// The largest rank decomposed without faer.
 const SMALL_N: usize = 128;
+/// The smallest rank from which latred's own decomposition runs in parallel instead of faer's:
+/// with 8 threads on the server, 1.1 times faster than faer on one thread at 512, 1.8 times at
+/// 1024 and 2.7 times at 2048, and slower below 512.
+const OWN_PAR_N: usize = 512;
 
 /// faer's buffers.
 struct FaerQr {
@@ -49,7 +56,7 @@ pub(crate) struct Qr {
 /// $`v_1, v_2, \dots`$ into the rest of `x`, and returns $`\tau`$.
 fn householder(x: &mut [f64]) -> f64 {
     let alpha = x[0];
-    let xnorm = x[1..].iter().map(|v| v * v).sum::<f64>().sqrt();
+    let xnorm = dot(&x[1..], &x[1..]).sqrt();
     if xnorm == 0.0 {
         return 0.0;
     }
@@ -62,20 +69,55 @@ fn householder(x: &mut [f64]) -> f64 {
     (beta - alpha) / beta
 }
 
+/// The dot product, with eight partial sums so that the compiler vectorizes it.
+#[inline]
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    let (ca, ra) = a.as_chunks::<8>();
+    let (cb, rb) = b.as_chunks::<8>();
+    let mut acc = [0.0; 8];
+    for (x, y) in ca.iter().zip(cb) {
+        for l in 0..8 {
+            acc[l] += x[l] * y[l];
+        }
+    }
+    let tail: f64 = ra.iter().zip(rb).map(|(x, y)| x * y).sum();
+    acc.iter().sum::<f64>() + tail
+}
+
 /// Applies $`\mathbf{I} - \tau \mathbf{v}\mathbf{v}^T`$, with $`v_0 = 1`$ and the rest of
 /// $`\mathbf{v}`$ in `v[1..]`, to `y`.
 fn reflect(v: &[f64], tau: f64, y: &mut [f64]) {
-    let s = tau * (y[0] + v[1..].iter().zip(&y[1..]).map(|(a, b)| a * b).sum::<f64>());
+    let s = tau * (y[0] + dot(&v[1..], &y[1..]));
     y[0] -= s;
     for (b, &a) in y[1..].iter_mut().zip(&v[1..]) {
         *b -= s * a;
     }
 }
 
+/// $`\mathbf{C} \gets (\mathbf{I} - \mathbf{V}\mathbf{T}\mathbf{V}^T)^T \mathbf{C} = \mathbf{C} -
+/// \mathbf{V}\mathbf{T}^T(\mathbf{V}^T\mathbf{C})`$, with sequential products.
+fn apply_wy(mut c: MatMut<'_, f64>, vd: &Mat<f64>, t: &Mat<f64>, par: Par) {
+    let (jb, nc) = (vd.ncols(), c.ncols());
+    let mut w = Mat::<f64>::zeros(jb, nc);
+    matmul(w.as_mut(), Accum::Replace, vd.transpose(), c.rb(), 1.0, par);
+    let mut w2 = Mat::<f64>::zeros(jb, nc);
+    matmul(
+        w2.as_mut(),
+        Accum::Replace,
+        t.transpose(),
+        w.as_ref(),
+        1.0,
+        par,
+    );
+    matmul(c.rb_mut(), Accum::Add, vd.as_ref(), w2.as_ref(), -1.0, par);
+}
+
 impl Qr {
     /// Buffers for bases of `n` vectors in dimension `d`, with $`n \le d`$.
     pub fn new(n: usize, d: usize, par: Par) -> Self {
-        let faer = (n > SMALL_N).then(|| {
+        let own = n <= SMALL_N || (n >= OWN_PAR_N && rayon::current_num_threads() > 1);
+        let faer = (!own).then(|| {
             let block = recommended_block_size::<f64>(d, n);
             FaerQr {
                 h: Mat::zeros(block, n.min(d)),
@@ -131,6 +173,33 @@ impl Qr {
             }
             self.factor();
         }
+        self.extract(r)
+    }
+
+    /// [`r_factor`](Self::r_factor) with latred's own decomposition only.
+    #[cfg(test)]
+    pub fn r_factor_own(&mut self, basis: &[i64], r: &mut Mat<f64>) -> Result<()> {
+        self.load(basis);
+        self.factor();
+        self.extract(r)
+    }
+
+    /// [`r_factor_own`](Self::r_factor_own) with panels of `block` columns, for benchmarks.
+    #[cfg(test)]
+    pub fn r_factor_own_block(
+        &mut self,
+        basis: &[i64],
+        r: &mut Mat<f64>,
+        block: usize,
+    ) -> Result<()> {
+        self.load(basis);
+        self.factor_with(block);
+        self.extract(r)
+    }
+
+    /// Copies the R-factor from `a` into `r`, with a nonnegative diagonal and zeros below it.
+    fn extract(&self, r: &mut Mat<f64>) -> Result<()> {
+        let n = self.n;
         for j in 0..n {
             let src = &self.a.col_as_slice(j)[..=j];
             if !src.iter().all(|x| x.is_finite()) {
@@ -155,11 +224,18 @@ impl Qr {
     /// Overwrites `a` with its R-factor on and above the diagonal, and with the Householder
     /// vectors below it.
     fn factor(&mut self) {
+        self.factor_with(BLOCK);
+    }
+
+    /// [`factor`](Self::factor) with panels of `block` columns. (Grouping panels into wider
+    /// super-panels that update the columns after them in one pass did not help: with 8 threads,
+    /// panels of 32 alone were as fast as any grouping up to n = 2048.)
+    fn factor_with(&mut self, block: usize) {
         let (n, d, par) = (self.n, self.d, self.par);
-        let mut tau = [0.0; BLOCK];
+        let mut tau = vec![0.0; block];
         let mut v = vec![0.0; d];
-        for j0 in (0..n).step_by(BLOCK) {
-            let jb = BLOCK.min(n - j0);
+        for j0 in (0..n).step_by(block) {
+            let jb = block.min(n - j0);
             // Factor the panel column by column.
             for (k, t) in tau.iter_mut().enumerate().take(jb) {
                 let c = j0 + k;
@@ -176,51 +252,47 @@ impl Qr {
             }
             let rest = n - j0 - jb;
             if rest == 0 {
+                break;
+            }
+            // The remaining columns, in parallel over blocks of columns, each block with
+            // sequential products.
+            let (vd, t) = self.compact_wy(j0, jb, &tau[..jb]);
+            let chunk = (rest / (2 * rayon::current_num_threads())).max(32);
+            let c = self.a.as_mut().submatrix_mut(j0, j0 + jb, d - j0, rest);
+            c.par_col_chunks_mut(chunk)
+                .for_each(|cc| apply_wy(cc, &vd, &t, par));
+        }
+    }
+
+    /// The unit lower trapezoidal $`\mathbf{V}`$ and the upper triangular $`\mathbf{T}`$ of the
+    /// panel of `jb` columns from `j0`, with $`\mathbf{H}_0 \mathbf{H}_1 \cdots =
+    /// \mathbf{I} - \mathbf{V}\mathbf{T}\mathbf{V}^T`$ (LAPACK's `dlarft`).
+    fn compact_wy(&self, j0: usize, jb: usize, tau: &[f64]) -> (Mat<f64>, Mat<f64>) {
+        let m = self.d - j0;
+        let mut vd = Mat::<f64>::zeros(m, jb);
+        for k in 0..jb {
+            let src = &self.a.col_as_slice(j0 + k)[j0 + k..];
+            let dst = &mut vd.col_as_slice_mut(k)[k..];
+            dst[0] = 1.0;
+            dst[1..].copy_from_slice(&src[1..]);
+        }
+        let mut t = Mat::<f64>::zeros(jb, jb);
+        for i in 0..jb {
+            t[(i, i)] = tau[i];
+            if i == 0 || tau[i] == 0.0 {
                 continue;
             }
-            // V, unit lower trapezoidal, and T with H_0 H_1 ... = I - V T V^T (LAPACK's dlarft).
-            let m = d - j0;
-            let mut vd = Mat::<f64>::zeros(m, jb);
-            for k in 0..jb {
-                let src = &self.a.col_as_slice(j0 + k)[j0 + k..];
-                let dst = &mut vd.col_as_slice_mut(k)[k..];
-                dst[0] = 1.0;
-                dst[1..].copy_from_slice(&src[1..]);
+            // z = V[:, ..i]^T v_i, then T[..i, i] = -tau_i T[..i, ..i] z.
+            let vi = vd.col_as_slice(i);
+            let z: Vec<f64> = (0..i)
+                .map(|l| dot(&vd.col_as_slice(l)[i..], &vi[i..]))
+                .collect();
+            for row in 0..i {
+                let s: f64 = (row..i).map(|l| t[(row, l)] * z[l]).sum();
+                t[(row, i)] = -tau[i] * s;
             }
-            let mut t = Mat::<f64>::zeros(jb, jb);
-            for i in 0..jb {
-                t[(i, i)] = tau[i];
-                if i == 0 || tau[i] == 0.0 {
-                    continue;
-                }
-                // z = V[:, ..i]^T v_i, then T[..i, i] = -tau_i T[..i, ..i] z.
-                let vi = vd.col_as_slice(i);
-                let z: Vec<f64> = (0..i)
-                    .map(|l| {
-                        let vl = vd.col_as_slice(l);
-                        vl[i..].iter().zip(&vi[i..]).map(|(a, b)| a * b).sum()
-                    })
-                    .collect();
-                for row in 0..i {
-                    let s: f64 = (row..i).map(|l| t[(row, l)] * z[l]).sum();
-                    t[(row, i)] = -tau[i] * s;
-                }
-            }
-            // C <- (I - V T V^T)^T C = C - V T^T (V^T C) for the remaining columns.
-            let mut c = self.a.as_mut().submatrix_mut(j0, j0 + jb, m, rest);
-            let mut w = Mat::<f64>::zeros(jb, rest);
-            matmul(w.as_mut(), Accum::Replace, vd.transpose(), c.rb(), 1.0, par);
-            let mut w2 = Mat::<f64>::zeros(jb, rest);
-            matmul(
-                w2.as_mut(),
-                Accum::Replace,
-                t.transpose(),
-                w.as_ref(),
-                1.0,
-                par,
-            );
-            matmul(c.rb_mut(), Accum::Add, vd.as_ref(), w2.as_ref(), -1.0, par);
         }
+        (vd, t)
     }
 }
 

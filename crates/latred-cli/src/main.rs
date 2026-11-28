@@ -274,6 +274,7 @@ fn run_lll(a: LllArgs) -> Result<(), String> {
         Deep::NonStrict => DeepTest::NonStrict,
     };
     p.size_reduce_output = !a.weak;
+    p.transform = a.transform.is_some();
     let mut log = match &a.log {
         Some(path) => {
             let mut f =

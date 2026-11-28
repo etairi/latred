@@ -54,6 +54,8 @@
 //! - \[Sey93\] M. Seysen. Simultaneous Reduction of a Lattice Basis and its Reciprocal Basis.
 //!   Combinatorica 13(3), 1993. <https://doi.org/10.1007/BF01202355>
 
+#[cfg(test)]
+mod bench;
 mod dense;
 mod global;
 mod local;
@@ -64,6 +66,7 @@ use std::time::{Duration, Instant};
 use faer::{Mat, Par};
 use rayon::prelude::*;
 
+use crate::intmul::Shape;
 use crate::rng::Rng;
 use crate::stats::{log_potential, profile_from_diagonal};
 use crate::verify::modp::{random_prime, rank_mod};
@@ -117,6 +120,10 @@ pub struct Params {
     /// Whether to size-reduce the output, so that it is $`\delta`$-LLL-reduced and not only
     /// $`\delta`$-weakly LLL-reduced. Default `true`.
     pub size_reduce_output: bool,
+    /// Whether to compute the transformation $`\mathbf{U}`$. Default `true`. Without it, the
+    /// reduction skips all updates of $`\mathbf{U}`$, up to half of its integer products, and
+    /// [`Reduction::transform`] is the empty $`0 \times 0`$ matrix.
+    pub transform: bool,
     /// The largest number of iterations before [`reduce`] fails. Default 100,000.
     pub max_iterations: usize,
 }
@@ -132,6 +139,7 @@ impl Default for Params {
             global_step: GlobalStep::Seysen,
             deep_test: DeepTest::Strict,
             size_reduce_output: true,
+            transform: true,
             max_iterations: 100_000,
         }
     }
@@ -175,7 +183,8 @@ pub struct Iteration<'a> {
 pub struct Reduction {
     /// The reduced basis $`\mathbf{U}\mathbf{B}`$, whose rows are the basis vectors.
     pub basis: IntMatrix,
-    /// The unimodular transformation $`\mathbf{U}`$.
+    /// The unimodular transformation $`\mathbf{U}`$, or the empty $`0 \times 0`$ matrix when
+    /// [`Params::transform`] is `false`.
     pub transform: IntMatrix,
     /// The number of iterations.
     pub iterations: usize,
@@ -280,9 +289,13 @@ impl<'p> Driver<'p> {
             n,
             d,
             basis: b.as_slice().to_vec(),
-            transform: identity(n),
+            transform: if p.transform { identity(n) } else { Vec::new() },
             scratch_basis: vec![0; n * d],
-            scratch_transform: vec![0; n * n],
+            scratch_transform: if p.transform {
+                vec![0; n * n]
+            } else {
+                Vec::new()
+            },
             r: Mat::zeros(n, n),
             w: identity(n),
             ranges: global::reduction_ranges(n),
@@ -312,7 +325,11 @@ impl<'p> Driver<'p> {
         self.timings.total = self.start.elapsed();
         Reduction {
             basis: IntMatrix::from_vec(self.n, self.d, self.basis).expect("n x d entries"),
-            transform: IntMatrix::from_vec(self.n, self.n, self.transform).expect("n x n entries"),
+            transform: if self.p.transform {
+                IntMatrix::from_vec(self.n, self.n, self.transform).expect("n x n entries")
+            } else {
+                IntMatrix::zeros(0, 0)
+            },
             iterations,
             threads: rayon::current_num_threads(),
             timings: self.timings,
@@ -456,23 +473,29 @@ impl<'p> Driver<'p> {
         if !segments.iter().any(|s| s.changed) {
             return Ok(false);
         }
+        // Replaces the rows of each changed segment by its transformation times them.
+        let apply = |rows: &mut [i64], seg: &Segment, cols: usize| -> Result<()> {
+            if !seg.changed {
+                return Ok(());
+            }
+            let w = seg.w;
+            let mut out = vec![0; w * cols];
+            intmul::mul(&seg.v, rows, w, w, cols, &mut out)?;
+            rows.copy_from_slice(&out);
+            Ok(())
+        };
         timed(&mut timings.local_update, || {
             basis[offset * d..]
                 .par_chunks_mut(ell * d)
-                .zip(transform[offset * n..].par_chunks_mut(ell * n))
                 .zip(segments.par_iter())
-                .try_for_each(|((rows, trows), seg)| {
-                    if !seg.changed {
-                        return Ok::<(), Error>(());
-                    }
-                    let w = seg.w;
-                    let mut out = vec![0; w * d.max(n)];
-                    intmul::mul(&seg.v, rows, w, w, d, &mut out[..w * d])?;
-                    rows.copy_from_slice(&out[..w * d]);
-                    intmul::mul(&seg.v, trows, w, w, n, &mut out[..w * n])?;
-                    trows.copy_from_slice(&out[..w * n]);
-                    Ok(())
-                })
+                .try_for_each(|(rows, seg)| apply(rows, seg, d))?;
+            if p.transform {
+                transform[offset * n..]
+                    .par_chunks_mut(ell * n)
+                    .zip(segments.par_iter())
+                    .try_for_each(|(rows, seg)| apply(rows, seg, n))?;
+            }
+            Ok::<(), Error>(())
         })?;
         Ok(true)
     }
@@ -502,15 +525,26 @@ impl<'p> Driver<'p> {
     /// $`\mathbf{W}`$ is the identity.
     fn apply_w(&mut self) -> Result<()> {
         let (n, d) = (self.n, self.d);
+        // Row c of the row-convention transformation W^T is column c of W, contiguous in `w`,
+        // and it changes vector c only if it has a nonzero entry before the diagonal.
         let w = &self.w;
-        if (1..n).all(|c| w[c * n..c * n + c].iter().all(|&x| x == 0)) {
+        let changed: Vec<usize> = (1..n)
+            .filter(|&c| w[c * n..c * n + c].iter().any(|&x| x != 0))
+            .collect();
+        if changed.is_empty() {
             return Ok(());
         }
-        // Column c of W, contiguous in `w`, is row c of the row-convention transformation.
-        intmul::mul(w, &self.basis, n, n, d, &mut self.scratch_basis)?;
-        std::mem::swap(&mut self.basis, &mut self.scratch_basis);
-        intmul::mul(w, &self.transform, n, n, n, &mut self.scratch_transform)?;
-        std::mem::swap(&mut self.transform, &mut self.scratch_transform);
+        apply_rows(w, &changed, &mut self.basis, &mut self.scratch_basis, n, d)?;
+        if self.p.transform {
+            apply_rows(
+                w,
+                &changed,
+                &mut self.transform,
+                &mut self.scratch_transform,
+                n,
+                n,
+            )?;
+        }
         Ok(())
     }
 
@@ -538,6 +572,35 @@ impl<'p> Driver<'p> {
         self.timings.finish += t.elapsed();
         res
     }
+}
+
+/// Replaces the rows of `m` (n × cols) by those of $`\mathbf{W}^T`$ `m`, for the lower
+/// unitriangular $`\mathbf{W}^T`$ stored row by row in `w`, whose rows other than `changed` are
+/// those of the identity. Few changed rows are multiplied on their own, many with the whole
+/// triangular product.
+fn apply_rows(
+    w: &[i64],
+    changed: &[usize],
+    m: &mut Vec<i64>,
+    scratch: &mut Vec<i64>,
+    n: usize,
+    cols: usize,
+) -> Result<()> {
+    if 2 * changed.len() >= n {
+        intmul::mul_shaped(w, m, n, n, cols, scratch, Shape::Lower)?;
+        std::mem::swap(m, scratch);
+        return Ok(());
+    }
+    let rows: Vec<i64> = changed
+        .iter()
+        .flat_map(|&c| w[c * n..(c + 1) * n].iter().copied())
+        .collect();
+    let mut out = vec![0i64; changed.len() * cols];
+    intmul::mul(&rows, m, changed.len(), n, cols, &mut out)?;
+    for (q, &c) in changed.iter().enumerate() {
+        m[c * cols..(c + 1) * cols].copy_from_slice(&out[q * cols..(q + 1) * cols]);
+    }
+    Ok(())
 }
 
 fn kernel_error(e: KernelError, a: usize, b: usize) -> Error {

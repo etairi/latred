@@ -9,11 +9,13 @@
 //! others, which the caller sets to the identity once.
 
 use faer::reborrow::{Reborrow, ReborrowMut};
+use std::collections::HashMap;
+
 use faer::{Accum, Mat, MatMut, MatRef, Par};
 use rayon::prelude::*;
 
 use super::dense::{matmul, solve_upper};
-use crate::intmul::{fits, max_abs, overflow};
+use crate::intmul::{self, fits, max_abs, overflow};
 use crate::{Error, Result};
 
 /// $`2^{53}`$: integers up to this size are exact in a double.
@@ -83,27 +85,24 @@ fn round_coefficient(x: f64) -> Result<f64> {
     }
 }
 
-/// The block of `w` (column-major, order `n`) with rows `r0..r0 + nr` and columns
-/// `c0..c0 + nc`, as doubles, which must be exact.
+/// The block of `w` with rows `r0..r0 + nr` and columns `c0..c0 + nc`, as doubles, which must be
+/// exact, where `w` stores columns from `base` on, each of length `n`, column-major.
 fn block_to_f64(
     w: &[i64],
     n: usize,
     r0: usize,
-    c0: usize,
+    base: usize,
     nr: usize,
     nc: usize,
+    c0: usize,
 ) -> Result<Mat<f64>> {
-    let big = (0..nc).any(|b| {
-        w[(c0 + b) * n + r0..(c0 + b) * n + r0 + nr]
-            .iter()
-            .any(|x| x.unsigned_abs() > 1 << 53)
-    });
-    if big {
+    let col = |b: usize| &w[(c0 + b - base) * n + r0..(c0 + b - base) * n + r0 + nr];
+    if (0..nc).any(|b| col(b).iter().any(|x| x.unsigned_abs() > 1 << 53)) {
         return Err(Error::Precision(
             "an entry of the global transformation exceeds 2^53".into(),
         ));
     }
-    Ok(Mat::from_fn(nr, nc, |a, b| w[(c0 + b) * n + r0 + a] as f64))
+    Ok(Mat::from_fn(nr, nc, |a, b| col(b)[a] as f64))
 }
 
 /// Writes the integers `x` into the block of `w` with rows from `r0` and columns from `c0`.
@@ -176,40 +175,169 @@ fn mul_w11_in_place(w: &mut [i64], n: usize, i: usize, j: usize, k: usize) -> Re
 
 /// Seysen-reduces the R-factor `r` in place \[DPS25, Alg. 1\] and writes the transformation into
 /// `w`, so that the new `r` is the old one times $`\mathbf{W}`$.
+///
+/// It recurses over the same tree of intervals as BLASter's iterative version. The two halves of
+/// an interval are reduced in parallel, and the step that combines them runs in parallel over
+/// blocks of columns, each block with sequential products and solves.
 pub(crate) fn seysen(r: &mut Mat<f64>, w: &mut [i64], ranges: &Ranges, par: Par) -> Result<()> {
     let n = r.nrows();
-    base_cases(r, w, &ranges.base)?;
-    for &(i, j, k) in &ranges.ranges {
-        let (m1, m2) = (j - i, k - j);
-        // S12' = R12 U22.
-        let u22 = block_to_f64(w, n, j, j, m2, m2)?;
-        let mut s12 = Mat::<f64>::zeros(m1, m2);
-        matmul(
-            s12.as_mut(),
-            Accum::Replace,
-            r.as_ref().submatrix(i, j, m1, m2),
-            u22.as_ref(),
-            1.0,
-            par,
-        );
-        // U12' = round(-S11^-1 S12'), with a triangular solve.
-        let s11 = r.as_ref().submatrix(i, i, m1, m1);
-        let mut x = s12.clone();
-        solve_upper(s11, x.as_mut(), par);
-        for b in 0..m2 {
-            for a in 0..m1 {
-                x[(a, b)] = round_coefficient(-x[(a, b)])?;
-            }
-        }
-        // S12 = S12' + S11 U12'.
-        matmul(s12.as_mut(), Accum::Add, s11, x.as_ref(), 1.0, par);
-        r.as_mut()
-            .submatrix_mut(i, j, m1, m2)
-            .copy_from(s12.as_ref());
-        // U12 = U11 U12'.
-        store_block(w, n, i, j, x.as_ref());
-        mul_w11_in_place(w, n, i, j, k)?;
+    let mids: HashMap<(usize, usize), usize> =
+        ranges.ranges.iter().map(|&(i, j, k)| ((i, k), j)).collect();
+    seysen_node(r.as_mut(), w, n, 0, n, &mids, par)
+}
+
+/// Intervals at least this long reduce their two halves in parallel.
+const PARALLEL_SPAN: usize = 64;
+
+/// Seysen's reduction of the interval $`[i, k)`$: `r` is its diagonal block of the R-factor and
+/// `w` holds columns $`i, \dots, k - 1`$ of $`\mathbf{W}`$, each of length $`n`$.
+fn seysen_node(
+    mut r: MatMut<'_, f64>,
+    w: &mut [i64],
+    n: usize,
+    i: usize,
+    k: usize,
+    mids: &HashMap<(usize, usize), usize>,
+    par: Par,
+) -> Result<()> {
+    let m = k - i;
+    if m < 2 {
+        return Ok(());
     }
+    if m == 2 {
+        let u = round_coefficient(-(r[(0, 1)] / r[(0, 0)]))?;
+        w[n + i] = u as i64;
+        r[(0, 1)] += r[(0, 0)] * u;
+        return Ok(());
+    }
+    let j = mids[&(i, k)];
+    let m1 = j - i;
+    let (mut r11, r12, _, mut r22) = r.rb_mut().split_at_mut(m1, m1);
+    let (w1, w2) = w.split_at_mut(m1 * n);
+    if m >= PARALLEL_SPAN {
+        let (a, b) = rayon::join(
+            || seysen_node(r11.rb_mut(), &mut *w1, n, i, j, mids, par),
+            || seysen_node(r22.rb_mut(), &mut *w2, n, j, k, mids, par),
+        );
+        a?;
+        b?;
+    } else {
+        seysen_node(r11.rb_mut(), &mut *w1, n, i, j, mids, par)?;
+        seysen_node(r22.rb_mut(), &mut *w2, n, j, k, mids, par)?;
+    }
+    combine(r11.rb(), r12, w1, w2, n, (i, j, k), par)
+}
+
+/// The combination step of Seysen's reduction for the interval $`[i, k)`$ split at $`j`$, with
+/// both halves reduced: $`\mathbf{S}_{12}' = \mathbf{R}_{12}\mathbf{W}_{22}`$,
+/// $`\mathbf{U}_{12}' = \lfloor -\mathbf{S}_{11}^{-1}\mathbf{S}_{12}' \rceil`$,
+/// $`\mathbf{R}_{12} \gets \mathbf{S}_{12}' + \mathbf{S}_{11}\mathbf{U}_{12}'`$ and
+/// $`\mathbf{W}_{12} \gets \mathbf{W}_{11}\mathbf{U}_{12}'`$, column block by column block.
+fn combine(
+    s11: MatRef<'_, f64>,
+    r12: MatMut<'_, f64>,
+    w1: &[i64],
+    w2: &mut [i64],
+    n: usize,
+    (i, j, k): (usize, usize, usize),
+    par: Par,
+) -> Result<()> {
+    let (m1, m2) = (j - i, k - j);
+    let cs = m2.div_ceil(2 * rayon::current_num_threads()).max(16);
+    // S12' = R12 W22, where W22 is upper unitriangular, so that the columns c0.. of the product
+    // need only the rows up to c0 + nc of W22. Where those columns of W22 are those of the
+    // identity, which becomes common as the basis converges, S12' is R12.
+    let mut s12 = Mat::<f64>::zeros(m1, m2);
+    {
+        let (r12, w2) = (r12.rb(), &*w2);
+        s12.par_col_chunks_mut(cs)
+            .enumerate()
+            .try_for_each(|(blk, mut sc)| {
+                let (c0, nc) = (blk * cs, sc.ncols());
+                let identity =
+                    (c0..c0 + nc).all(|c| w2[c * n + j..c * n + j + c].iter().all(|&x| x == 0));
+                if identity {
+                    sc.copy_from(r12.submatrix(0, c0, m1, nc));
+                } else {
+                    let u22 = block_to_f64(w2, n, j, 0, c0 + nc, nc, c0)?;
+                    matmul(
+                        sc.rb_mut(),
+                        Accum::Replace,
+                        r12.submatrix(0, 0, m1, c0 + nc),
+                        u22.as_ref(),
+                        1.0,
+                        par,
+                    );
+                }
+                Ok::<(), Error>(())
+            })?;
+    }
+    // U12' = round(-S11^-1 S12') and R12 = S12' + S11 U12', column block by column block, with
+    // U12' stored column by column, that is (U12')^T row by row. Only the nonzero columns of U12'
+    // enter the product.
+    let mut xt = vec![0i64; m2 * m1];
+    r12.par_col_chunks_mut(cs)
+        .zip(s12.par_col_chunks(cs))
+        .zip(xt.par_chunks_mut(cs * m1))
+        .try_for_each(|((mut rc, sc), xc)| {
+            let nc = rc.ncols();
+            let mut x = sc.to_owned();
+            solve_upper(s11, x.as_mut(), par);
+            let mut nonzero = Vec::new();
+            for b in 0..nc {
+                let mut any = false;
+                for a in 0..m1 {
+                    let u = round_coefficient(-x[(a, b)])?;
+                    x[(a, b)] = u;
+                    xc[b * m1 + a] = u as i64;
+                    any |= u != 0.0;
+                }
+                if any {
+                    nonzero.push(b);
+                }
+            }
+            rc.copy_from(sc);
+            if !nonzero.is_empty() {
+                let xs = Mat::from_fn(m1, nonzero.len(), |a, q| x[(a, nonzero[q])]);
+                let mut prod = Mat::<f64>::zeros(m1, nonzero.len());
+                matmul(prod.as_mut(), Accum::Replace, s11, xs.as_ref(), 1.0, par);
+                for (q, &b) in nonzero.iter().enumerate() {
+                    for a in 0..m1 {
+                        rc[(a, b)] += prod[(a, q)];
+                    }
+                }
+            }
+            Ok::<(), Error>(())
+        })?;
+    // W12 = W11 U12' exactly, as the row-major product (W12)^T = (U12')^T W11^T, where W11 stored
+    // column by column is W11^T row by row, over the nonzero columns of U12' only.
+    let nonzero: Vec<usize> = (0..m2)
+        .filter(|&b| xt[b * m1..(b + 1) * m1].iter().any(|&x| x != 0))
+        .collect();
+    let mut out = vec![0i64; nonzero.len() * m1];
+    if !nonzero.is_empty() {
+        let w11: Vec<i64> = (0..m1)
+            .flat_map(|c| w1[c * n + i..c * n + j].iter().copied())
+            .collect();
+        let xs: Vec<i64> = nonzero
+            .iter()
+            .flat_map(|&b| xt[b * m1..(b + 1) * m1].iter().copied())
+            .collect();
+        intmul::mul(&xs, &w11, nonzero.len(), m1, m1, &mut out)?;
+    }
+    let mut slot = vec![usize::MAX; m2];
+    for (q, &b) in nonzero.iter().enumerate() {
+        slot[b] = q;
+    }
+    w2.par_chunks_mut(n)
+        .zip(slot.par_iter())
+        .for_each(|(col, &q)| {
+            if q == usize::MAX {
+                col[i..j].fill(0);
+            } else {
+                col[i..j].copy_from_slice(&out[q * m1..(q + 1) * m1]);
+            }
+        });
     Ok(())
 }
 
@@ -226,7 +354,7 @@ pub(crate) fn size_reduce(
     for &(i, j, k) in &ranges.ranges {
         let (m1, m2) = (j - i, k - j);
         // T = R12 U22.
-        let u22 = block_to_f64(w, n, j, j, m2, m2)?;
+        let u22 = block_to_f64(w, n, j, 0, m2, m2, j)?;
         let mut t = Mat::<f64>::zeros(m1, m2);
         matmul(
             t.as_mut(),

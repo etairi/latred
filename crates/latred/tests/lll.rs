@@ -193,6 +193,26 @@ fn iteration_callback_sees_a_decreasing_potential() {
 }
 
 #[test]
+fn the_transformation_on_request() {
+    for (n, depth) in [(40, 0), (100, 0), (100, 4)] {
+        let b = qary_reversed(n, s1_prime(n), 6);
+        let mut p = params();
+        p.depth = depth;
+        let with = reduce_checked(&b, &p);
+        p.transform = false;
+        let without = reduce(&b, &p).unwrap();
+        assert_eq!(without.basis, with.basis, "n = {n}, depth {depth}");
+        assert_eq!(
+            (without.transform.nrows(), without.transform.ncols()),
+            (0, 0)
+        );
+        // The verifier reconstructs the transformation of a q-ary basis.
+        let v = verify(&b, &without.basis, None, &VerifyOptions::default()).unwrap();
+        assert!(v.lattice.is_verified() && v.lll.lll_reduced());
+    }
+}
+
+#[test]
 fn trivial_and_invalid_inputs() {
     // One vector, and an already reduced basis.
     let one = IntMatrix::from_rows(&[[3, 4]]).unwrap();
