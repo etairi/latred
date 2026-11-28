@@ -13,6 +13,11 @@ dense linear algebra for the global steps. On q-ary lattices that machine precis
 
 ## Features
 
+- **LLL and deep-LLL reduction** (`latred lll`, module `lll`) with the segmented algorithm of
+  BLASter [DPS25] on multiple threads. It returns a δ-LLL-reduced basis and the unimodular
+  transformation that produced it, or an error when double precision or 64-bit integers do not
+  suffice. Every integer operation is exact and checked for overflow. The algorithm, its options
+  and its differences from BLASter are described in [docs/reduction.md](docs/reduction.md).
 - **Bases in fplll's text format**, which fplll, NTL and flatter also read and write, with 64-bit
   integer entries. Windows line endings and UTF-16 files with a byte order mark are read too.
 - **An independent verifier of reduction results** (`latred verify`, module `verify`). It checks
@@ -35,24 +40,26 @@ latred is tested on Linux, macOS and Windows, with Rust 1.88 and later.
 
 ### Limitations
 
-- latred has no fast reduction yet. Its only LLL is the exact reference, whose big-integer
-  arithmetic makes it practical in small dimensions only.
-- Basis entries must fit in 64 bits.
+- The reduction computes Gram–Schmidt data in double precision, as BLASter does, which limits
+  the lattices it can reduce [DPS25, Sec. 5.4]. Beyond that limit it returns an error.
+- Basis entries must fit in 64 bits, and so must those of the transformation.
 - The verifier's lattice check is randomized, and its LLL check is exact only up to rank 64 by
   default. [docs/verification.md](docs/verification.md#limitations) gives the details.
 
 ## Usage
 
 The `latred` command reads and writes bases in fplll's format and prints its results as one line
-of JSON. For example, to check fplll's reduction of a q-ary basis:
+of JSON. For example, to reduce a q-ary basis and check the result:
 
 ```sh
 cargo build --release
-target/release/latred gen qary 40 20 1009 --seed 1 > in.lat
-fplll in.lat > out.lat
-target/release/latred verify --input in.lat --output out.lat --require lll
+target/release/latred gen qary 256 128 829561 --seed 1 > in.lat
+target/release/latred lll in.lat -o out.lat --transform u.lat
+target/release/latred verify --input in.lat --output out.lat --transform u.lat --require lll
 target/release/latred stats out.lat
 ```
+
+`latred verify` checks the outputs of other tools as well, such as `fplll in.lat > out.lat`.
 
 `latred verify` exits with status 0 when the required checks pass, 1 when they do not, and 2 on a
 usage error or an input it cannot read. `latred --help` lists the commands and their options.
@@ -63,9 +70,10 @@ The API documentation writes its formulas in KaTeX. `cargo docs` builds it with 
 ## Credits
 
 latred builds on BLASter [DPS25] by Léo Ducas, Ludo N. Pulles and Marc Stevens, released under the
-MIT license, including its enumeration code by Marc Stevens (MIT). Code ported from BLASter keeps
-their copyright notices, which will be listed in a third-party notice file when the first ported
-code lands.
+MIT license, including its enumeration code by Marc Stevens (MIT). The reduction in
+`crates/latred/src/lll` is ported from BLASter, whose copyright notice and license are in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). latred uses faer [faer] for dense linear
+algebra.
 
 ## License
 
@@ -79,6 +87,9 @@ MIT, see [LICENSE](LICENSE).
 [DPS25] L. Ducas, L. N. Pulles, M. Stevens. Towards a Modern LLL Implementation. ASIACRYPT 2025.
 https://eprint.iacr.org/2025/774. Code: BLASter, https://github.com/ludopulles/BLASter, commit
 `a3ce954`.
+
+[faer] S. Quiñones. faer, a linear algebra library for Rust, version 0.24.
+https://codeberg.org/sarah-quinones/faer
 
 [fplll] The FPLLL development team. fplll, a lattice reduction library, version 5.5.0, 2024.
 https://github.com/fplll/fplll

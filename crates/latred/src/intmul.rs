@@ -116,3 +116,70 @@ fn mul_block_i128(
 pub(crate) fn overflow(what: &str) -> Error {
     Error::Overflow(format!("{what} does not fit in 64 bits"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::Rng;
+
+    fn naive(a: &[i64], b: &[i64], m: usize, k: usize, p: usize) -> Vec<Option<i64>> {
+        (0..m * p)
+            .map(|ij| {
+                let (i, j) = (ij / p, ij % p);
+                let s: i128 = (0..k)
+                    .map(|t| a[i * k + t] as i128 * b[t * p + j] as i128)
+                    .sum();
+                i64::try_from(s).ok()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn products_match_128_bit_arithmetic() {
+        let mut rng = Rng::new(1);
+        for (m, k, p, bound) in [
+            (1, 1, 1, 10),
+            (3, 5, 7, 1000),
+            (17, 9, 600, 1 << 20),
+            (40, 300, 33, 1 << 40),
+            (9, 70, 1100, 1 << 30),
+        ] {
+            let a: Vec<i64> = (0..m * k).map(|_| rng.range_i64(-bound, bound)).collect();
+            let b: Vec<i64> = (0..k * p).map(|_| rng.range_i64(-bound, bound)).collect();
+            let expected = naive(&a, &b, m, k, p);
+            let mut out = vec![0; m * p];
+            let res = mul(&a, &b, m, k, p, &mut out);
+            if expected.iter().all(Option::is_some) {
+                res.unwrap();
+                assert!(
+                    out.iter().zip(&expected).all(|(x, e)| Some(*x) == *e),
+                    "{m} x {k} x {p}"
+                );
+            } else {
+                assert!(matches!(res, Err(Error::Overflow(_))), "{m} x {k} x {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_is_reported_and_exact_large_products_are_not() {
+        let big = i64::MAX / 2;
+        // 2 * big + 2 * big overflows, big * 1 + big * 1 - big does not.
+        let a = [big, big];
+        let b = [2, 2];
+        let mut out = [0];
+        assert!(matches!(
+            mul(&a, &b, 1, 2, 1, &mut out),
+            Err(Error::Overflow(_))
+        ));
+        let a = [big, big, -big];
+        let b = [1, 1, 1];
+        mul(&a, &b, 1, 3, 1, &mut out).unwrap();
+        assert_eq!(out[0], big);
+        // Partial sums beyond 64 bits that cancel are fine with 128-bit accumulation.
+        let a = [i64::MAX, i64::MAX, i64::MIN + 1, i64::MIN + 1];
+        let b = [1, 1, 1, 1];
+        mul(&a, &b, 1, 4, 1, &mut out).unwrap();
+        assert_eq!(out[0], 0);
+    }
+}

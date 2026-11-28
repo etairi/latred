@@ -106,6 +106,9 @@ struct LllArgs {
     /// Number of threads, 0 for one per core.
     #[arg(short = 'j', long, default_value_t = 0)]
     threads: usize,
+    /// Threads of the QR decompositions and the global step's matrix products, 0 for all.
+    #[arg(long, default_value_t = 0)]
+    linalg_threads: usize,
     /// The global step of each iteration.
     #[arg(long, value_enum, default_value_t = Global::Seysen)]
     global: Global,
@@ -257,6 +260,7 @@ fn run_lll(a: LllArgs) -> Result<(), String> {
     p.segment = a.segment;
     p.depth = a.depth;
     p.threads = a.threads;
+    p.linalg_threads = a.linalg_threads;
     p.global_step = match a.global {
         Global::Seysen => GlobalStep::Seysen,
         Global::Size => GlobalStep::SizeReduction,
@@ -323,6 +327,7 @@ fn run_lll(a: LllArgs) -> Result<(), String> {
             json!({
                 "iterations": red.iterations,
                 "threads": red.threads,
+                "linalg_threads": a.linalg_threads,
                 "reversed": reverse,
                 "t_qr": s(t.qr),
                 "t_lll": s(t.local + t.local_update),

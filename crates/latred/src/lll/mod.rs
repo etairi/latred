@@ -36,6 +36,7 @@
 //! - \[Sey93\] M. Seysen. Simultaneous Reduction of a Lattice Basis and its Reciprocal Basis.
 //!   Combinatorica 13(3), 1993. <https://doi.org/10.1007/BF01202355>
 
+mod dense;
 mod global;
 mod local;
 mod qr;
@@ -84,6 +85,10 @@ pub struct Params {
     pub depth: usize,
     /// The number of threads, or 0 for the current rayon thread pool. Default 0.
     pub threads: usize,
+    /// The number of threads of the dense linear algebra (QR decompositions, and the products
+    /// and triangular solves of the global step), at most `threads`, or 0 for all of them.
+    /// Default 0. The segments and the integer products always use all threads.
+    pub linalg_threads: usize,
     /// The global step. Default [`GlobalStep::Seysen`].
     pub global_step: GlobalStep,
     /// The test for deep insertions. Default [`DeepTest::Strict`].
@@ -102,6 +107,7 @@ impl Default for Params {
             segment: 64,
             depth: 0,
             threads: 0,
+            linalg_threads: 0,
             global_step: GlobalStep::Seysen,
             deep_test: DeepTest::Strict,
             size_reduce_output: true,
@@ -243,7 +249,11 @@ fn identity(n: usize) -> Vec<i64> {
 impl<'p> Driver<'p> {
     fn new(b: &IntMatrix, p: &'p Params) -> Self {
         let (n, d) = (b.nrows(), b.ncols());
-        let par = Par::rayon(0);
+        let all = rayon::current_num_threads();
+        let par = match p.linalg_threads {
+            0 => Par::rayon(all),
+            t => Par::rayon(t.min(all)),
+        };
         Driver {
             p,
             n,

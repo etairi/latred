@@ -1,24 +1,38 @@
-//! The R-factor of the global basis by a blocked Householder QR decomposition in double precision.
+//! The R-factor of the global basis by a Householder QR decomposition in double precision.
 //!
-//! The algorithm is LAPACK's `dgeqrf`: each panel of [`BLOCK`] columns is factored column by
-//! column, and its reflectors are applied to the remaining columns at once in the compact WY form
-//! $`\mathbf{I} - \mathbf{V}\mathbf{T}\mathbf{V}^T`$, with faer's matrix products.
-//!
-//! faer's own QR decomposition is not used because it estimates the rank: it treats a column
-//! whose new diagonal entry is below about $`16 (d - k) \varepsilon`$ times the norm of the
-//! previous columns as dependent and leaves it out. In the middle of a reduction, the basis
+//! Large bases use faer's blocked QR decomposition. faer estimates the rank, though: it treats a
+//! column whose new diagonal entry is below about $`16 (d - k) \varepsilon`$ times the norm of
+//! the previous columns as dependent and leaves it out. In the middle of a reduction, the basis
 //! vectors can be long compared with their smallest Gram–Schmidt norms. The R-factor then has
 //! large relative errors in its small diagonal entries, but BLASter's iterations need these
-//! approximate values, as LAPACK computes them, and not zeros.
+//! approximate values, as LAPACK computes them, and not zeros. When faer reports a rank below
+//! $`n`$, the decomposition is therefore repeated with latred's own implementation of LAPACK's
+//! `dgeqrf`: each panel of [`BLOCK`] columns is factored column by column, and its reflectors are
+//! applied to the remaining columns at once in the compact WY form
+//! $`\mathbf{I} - \mathbf{V}\mathbf{T}\mathbf{V}^T`$. Small bases use that implementation
+//! directly, which avoids faer's fixed costs, see [`dense`](super::dense).
 
-use faer::linalg::matmul::matmul;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::qr::no_pivoting::factor::{
+    qr_in_place, qr_in_place_scratch, recommended_block_size,
+};
 use faer::reborrow::{Reborrow, ReborrowMut};
 use faer::{Accum, Mat, Par};
 
+use super::dense::matmul;
 use crate::{Error, Result};
 
 /// The panel width.
 const BLOCK: usize = 32;
+/// The largest rank decomposed without faer.
+const SMALL_N: usize = 128;
+
+/// faer's buffers.
+struct FaerQr {
+    /// The block Householder coefficients.
+    h: Mat<f64>,
+    mem: MemBuffer,
+}
 
 /// The buffers of repeated QR decompositions of $`n \times d`$ bases.
 pub(crate) struct Qr {
@@ -26,6 +40,7 @@ pub(crate) struct Qr {
     d: usize,
     /// The basis as a $`d \times n`$ column-major matrix: column $`j`$ is basis vector $`j`$.
     a: Mat<f64>,
+    faer: Option<FaerQr>,
     par: Par,
 }
 
@@ -60,25 +75,62 @@ fn reflect(v: &[f64], tau: f64, y: &mut [f64]) {
 impl Qr {
     /// Buffers for bases of `n` vectors in dimension `d`, with $`n \le d`$.
     pub fn new(n: usize, d: usize, par: Par) -> Self {
+        let faer = (n > SMALL_N).then(|| {
+            let block = recommended_block_size::<f64>(d, n);
+            FaerQr {
+                h: Mat::zeros(block, n.min(d)),
+                mem: MemBuffer::new(qr_in_place_scratch::<f64>(
+                    d,
+                    n,
+                    block,
+                    par,
+                    Default::default(),
+                )),
+            }
+        });
         Qr {
             n,
             d,
             a: Mat::zeros(d, n),
+            faer,
             par,
+        }
+    }
+
+    fn load(&mut self, basis: &[i64]) {
+        let d = self.d;
+        for j in 0..self.n {
+            let col = self.a.col_as_slice_mut(j);
+            for (x, &y) in col.iter_mut().zip(&basis[j * d..(j + 1) * d]) {
+                *x = y as f64;
+            }
         }
     }
 
     /// Writes the R-factor of the basis whose rows are `basis` (row-major $`n \times d`$) into
     /// the $`n \times n`$ matrix `r`, with a nonnegative diagonal and zeros below it.
     pub fn r_factor(&mut self, basis: &[i64], r: &mut Mat<f64>) -> Result<()> {
-        let (n, d) = (self.n, self.d);
-        for j in 0..n {
-            let col = self.a.col_as_slice_mut(j);
-            for (x, &y) in col.iter_mut().zip(&basis[j * d..(j + 1) * d]) {
-                *x = y as f64;
+        let n = self.n;
+        self.load(basis);
+        let full_rank = match &mut self.faer {
+            Some(f) => {
+                let info = qr_in_place(
+                    self.a.as_mut(),
+                    f.h.as_mut(),
+                    self.par,
+                    MemStack::new(&mut f.mem),
+                    Default::default(),
+                );
+                info.rank == n.min(self.d)
             }
+            None => false,
+        };
+        if !full_rank {
+            if self.faer.is_some() {
+                self.load(basis);
+            }
+            self.factor();
         }
-        self.factor();
         for j in 0..n {
             let src = &self.a.col_as_slice(j)[..=j];
             if !src.iter().all(|x| x.is_finite()) {
@@ -188,6 +240,7 @@ mod tests {
             (33, 33),
             (70, 90),
             (100, 100),
+            (150, 170),
         ] {
             let basis: Vec<i64> = (0..n * d).map(|_| rng.range_i64(-1000, 1000)).collect();
             let mut qr = Qr::new(n, d, Par::Seq);
@@ -207,5 +260,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A basis with a vector that is a huge multiple of another plus a unit vector, so that its
+    /// Gram–Schmidt norm, at most 1, is below faer's rank threshold: faer leaves the column out,
+    /// and the fallback still gives a positive norm.
+    #[test]
+    fn nearly_dependent_vectors_keep_a_positive_norm() {
+        let (n, k) = (150, 75);
+        let mut rng = crate::rng::Rng::new(9);
+        let mut basis: Vec<i64> = (0..n * n).map(|_| rng.range_i64(-100, 100)).collect();
+        for j in 0..n {
+            basis[k * n + j] = (1 << 40) * basis[(k - 1) * n + j];
+        }
+        basis[k * n] += 1;
+        let mut a = Mat::from_fn(n, n, |i, j| basis[j * n + i] as f64);
+        let block = recommended_block_size::<f64>(n, n);
+        let mut h = Mat::zeros(block, n);
+        let mut mem = MemBuffer::new(qr_in_place_scratch::<f64>(
+            n,
+            n,
+            block,
+            Par::Seq,
+            Default::default(),
+        ));
+        let info = qr_in_place(
+            a.as_mut(),
+            h.as_mut(),
+            Par::Seq,
+            MemStack::new(&mut mem),
+            Default::default(),
+        );
+        assert!(info.rank < n, "faer kept the column");
+        let mut qr = Qr::new(n, n, Par::Seq);
+        let mut r = Mat::zeros(n, n);
+        qr.r_factor(&basis, &mut r).unwrap();
+        assert!((0..n).all(|i| r[(i, i)] > 0.0));
     }
 }

@@ -2,7 +2,7 @@
 
 The scripts in `tools/` run lattice reduction tools on the instance sets of [DPS25, Sec. 5],
 check every output with `latred verify`, and record time, memory and the quality of the output
-as CSV. The tools are fplll [fplll], flatter [RH23] and BLASter [DPS25]. The scripts run on Linux
+as CSV. The tools are latred, fplll [fplll], flatter [RH23] and BLASter [DPS25]. The scripts run on Linux
 and macOS, and everything they build or write goes into the `bench/` directory, which git
 ignores.
 
@@ -35,6 +35,7 @@ last.
 python3 tools/bench/run.py --set S1 --tool fplll --jobs 8 --cpus 0-15
 python3 tools/bench/run.py --set S2 --tool flatter --threads 16 --cpus 0-15 --dims 128,256
 python3 tools/bench/run.py --set S2 --tool blaster --threads 16 --blas-threads 1 --cpus 0-15
+python3 tools/bench/run.py --set S2 --tool latred --threads 16 --depth 4 --cpus 0-15
 ```
 
 The tools run with their defaults:
@@ -46,14 +47,21 @@ The tools run with their defaults:
   segments of 64 vectors. Its BLAS library has its own threads, which `--blas-threads` sets
   through `OPENBLAS_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS` and `MKL_NUM_THREADS`. It defaults to
   `--threads`. The runs of [DPS25] used one BLAS thread.
+- latred: `latred lll FILE -o OUT -j THREADS -v`, which uses Seysen's reduction, segments of 64
+  vectors and a final size reduction, see [reduction.md](reduction.md).
+
+`--depth D` runs BLASter or latred with deep insertions of depth $`D`$. `--extra` passes more
+options to them, for example `--extra="--global size"` for latred, and `--tag` names such a
+variant in the configuration, and so in the name of the CSV file.
 
 `--jobs` runs several instances at once. On Linux, `--cpus` pins each job to its own share of
 the listed CPUs with `taskset`, and `--shared-cpus` gives every job all of them instead, for a
 machine that other work keeps busy. `--dims` and `--seeds` select part of a set, `--timeout`
 limits each instance (4 hours by default), and `--resume` skips the instances already in the CSV
 file. Wall time is measured around the process. User time, system time and peak memory come from
-`wait4`. For BLASter, the CSV file also records the iteration count and the time breakdown that
-it prints with `-v`.
+`wait4`. For BLASter and latred, the CSV file also records the iteration count and the time
+breakdown that they print with `-v`. Each row records the latred commit. In a copy of the
+repository that is not a git checkout, a `REVISION` file at its root gives the commit instead.
 
 Each instance ends with one of these statuses:
 
@@ -69,7 +77,7 @@ The LLL conditions of every verified output are recorded as well, with $`\delta 
 $`\eta = 0.51`$, as described in [verification.md](verification.md).
 
 `python3 tools/bench/summarize.py bench/results/*.csv` prints a Markdown table with one row per
-machine, set, dimension, tool and thread counts. It gives the number of verified outputs, the
+machine, set, dimension, tool, variant (such as `--depth 4`) and thread counts. It gives the number of verified outputs, the
 mean and standard deviation of their wall time and slope, their mean root Hermite factor, and
 how many of them are LLL-reduced and weakly reduced.
 

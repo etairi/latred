@@ -8,12 +8,11 @@
 //! Both functions overwrite every entry of $`\mathbf{W}`$ above the diagonal and leave the
 //! others, which the caller sets to the identity once.
 
-use faer::linalg::matmul::matmul;
-use faer::linalg::triangular_solve::solve_upper_triangular_in_place;
 use faer::reborrow::{Reborrow, ReborrowMut};
 use faer::{Accum, Mat, MatMut, MatRef, Par};
 use rayon::prelude::*;
 
+use super::dense::{matmul, solve_upper};
 use crate::intmul::{fits, max_abs, overflow};
 use crate::{Error, Result};
 
@@ -196,7 +195,7 @@ pub(crate) fn seysen(r: &mut Mat<f64>, w: &mut [i64], ranges: &Ranges, par: Par)
         // U12' = round(-S11^-1 S12'), with a triangular solve.
         let s11 = r.as_ref().submatrix(i, i, m1, m1);
         let mut x = s12.clone();
-        solve_upper_triangular_in_place(s11, x.as_mut(), par);
+        solve_upper(s11, x.as_mut(), par);
         for b in 0..m2 {
             for a in 0..m1 {
                 x[(a, b)] = round_coefficient(-x[(a, b)])?;
@@ -398,6 +397,106 @@ mod tests {
                 ]
             }
         );
+    }
+
+    /// The R-factor of a reduced q-ary basis mixed by a random unimodular transformation with
+    /// small coefficients, as the global steps see them during a reduction.
+    fn random_r(n: usize, seed: u64) -> Mat<f64> {
+        let mut b = crate::generate::qary(n, n / 2, 1009, seed).unwrap();
+        b.reverse_rows();
+        let b = crate::lll::reduce(&b, &crate::lll::Params::default())
+            .unwrap()
+            .basis;
+        let (b, _) = crate::generate::scramble(&b, 3 * n, 3, seed).unwrap();
+        let mut r = Mat::zeros(n, n);
+        super::super::qr::Qr::new(n, n, Par::Seq)
+            .r_factor(b.as_slice(), &mut r)
+            .unwrap();
+        r
+    }
+
+    fn check_transform(r0: &Mat<f64>, r: &Mat<f64>, w: &[i64]) {
+        let n = r0.nrows();
+        for j in 0..n {
+            assert_eq!(w[j * n + j], 1);
+            assert!(
+                w[j * n + j + 1..(j + 1) * n].iter().all(|&x| x == 0),
+                "W not upper triangular"
+            );
+            for i in 0..=j {
+                // (R0 W)_ij = sum_l R0_il W_lj.
+                let s: f64 = (i..=j).map(|l| r0[(i, l)] * w[j * n + l] as f64).sum();
+                let scale: f64 = (i..=j)
+                    .map(|l| (r0[(i, l)] * w[j * n + l] as f64).abs())
+                    .sum();
+                assert!(
+                    (s - r[(i, j)]).abs() <= 1e-9 * (1.0 + scale),
+                    "R W mismatch at ({i}, {j})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn size_reduction_bounds_every_coefficient() {
+        for (n, seed) in [(2, 1), (7, 2), (40, 3), (100, 4)] {
+            let r0 = random_r(n, seed);
+            let mut r = r0.clone();
+            let mut w = vec![0i64; n * n];
+            for i in 0..n {
+                w[i * n + i] = 1;
+            }
+            size_reduce(&mut r, &mut w, &reduction_ranges(n), Par::Seq).unwrap();
+            check_transform(&r0, &r, &w);
+            assert!(
+                max_mu(r.as_ref()) <= 0.5 + 1e-9,
+                "n = {n}: {}",
+                max_mu(r.as_ref())
+            );
+            for i in 0..n {
+                assert_eq!(r[(i, i)], r0[(i, i)]);
+            }
+        }
+    }
+
+    #[test]
+    fn seysen_reduction_satisfies_its_definition() {
+        for (n, seed) in [(2, 5), (9, 6), (64, 7), (100, 8)] {
+            let r0 = random_r(n, seed);
+            let mut r = r0.clone();
+            let mut w = vec![0i64; n * n];
+            for i in 0..n {
+                w[i * n + i] = 1;
+            }
+            let rg = reduction_ranges(n);
+            seysen(&mut r, &mut w, &rg, Par::Seq).unwrap();
+            check_transform(&r0, &r, &w);
+            // [DPS25, Def. 1]: |(R11^-1 R12)_ab| <= 1/2 for every triple, and the base cases are
+            // size-reduced. With Remark 2, the superdiagonal is size-reduced.
+            for &(i, j, k) in &rg.ranges {
+                let mut x = r.as_ref().submatrix(i, j, j - i, k - j).to_owned();
+                faer::linalg::triangular_solve::solve_upper_triangular_in_place(
+                    r.as_ref().submatrix(i, i, j - i, j - i),
+                    x.as_mut(),
+                    Par::Seq,
+                );
+                for b in 0..k - j {
+                    for a in 0..j - i {
+                        assert!(
+                            x[(a, b)].abs() <= 0.5 + 1e-6,
+                            "n = {n}, ({i}, {j}, {k}): {}",
+                            x[(a, b)]
+                        );
+                    }
+                }
+            }
+            for i in 0..n - 1 {
+                assert!(
+                    r[(i, i + 1)].abs() <= 0.5 * r[(i, i)] + 1e-9,
+                    "superdiagonal at {i}"
+                );
+            }
+        }
     }
 
     #[test]
