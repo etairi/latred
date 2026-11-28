@@ -57,7 +57,7 @@ input as given.
 | `--deep-test` | `strict` | insert when $`\delta R_{ii}^2 > x`$ as in [DPS25, Alg. 4] (`strict`), or when $`x \le \delta R_{ii}^2`$ as in BLASter's code (`non-strict`) |
 | `--weak` | off | skip the final size reduction |
 | `--no-reverse` | off | keep the order of a q-ary input |
-| `--transform FILE` | none | also write $`\mathbf{U}`$ |
+| `--transform FILE` | none | also compute and write $`\mathbf{U}`$, which otherwise is not computed |
 | `--log FILE` | none | one CSV line per iteration: iteration, wall time, root Hermite factor, slope, potential |
 | `-v`, `--verbose` | off | the number of iterations and the time of each step, as JSON on standard error |
 | `-p`, `--profile` | off | the profile $`(\lg \lVert\mathbf{b}_i^*\rVert)_i`$ of the output, its slope and root Hermite factor, as JSON on standard error |
@@ -69,7 +69,11 @@ function after every iteration with the current profile.
 
 All updates of the basis and of $`\mathbf{U}`$ are exact integer operations, and each of them is
 checked for overflow, so $`\mathbf{B}' = \mathbf{U}\mathbf{B}`$ holds exactly and
-$`\mathbf{U}`$ is unimodular. The LLL conditions are established in double precision. They are
+$`\mathbf{U}`$ is unimodular. The integer matrix products run as double-precision products,
+which are faster, and stay exact: the right factor is split into digits small enough that every
+partial sum is an integer below $`2^{53}`$, and the digit products are recombined in 128-bit
+integers. The library computes $`\mathbf{U}`$ only when `Params::transform` is set, which is the
+default, and `latred lll` only with `--transform`. The LLL conditions are established in double precision. They are
 not proved, and `latred verify` checks them independently, exactly or in double-double
 arithmetic (see [verification.md](verification.md)).
 
@@ -94,16 +98,21 @@ basis.
 - **The final size reduction** makes the output $`\delta`$-LLL-reduced. BLASter returns the
   weakly reduced basis that Seysen's reduction leaves.
 - **Integer overflow is detected.** BLASter does not report an overflow while updating the basis
-  [DPS25, Sec. 5.4]. latred bounds the entries of every product and falls back to 128-bit
-  accumulation when the bound exceeds 64 bits.
+  [DPS25, Sec. 5.4]. latred checks every entry of every product.
 - **Termination is enforced.** A segment whose reduction exceeds a large step budget, a potential
   that stops decreasing, or an iteration limit returns an error. [DPS25, Sec. 5.4] reports runs
   where a local reduction never terminated.
-- **The QR decomposition** is faer's [faer] for large bases, and latred's own blocked
-  Householder decomposition, as LAPACK's `dgeqrf`, for small ones and whenever faer reports a
-  rank deficiency (see below). BLASter calls NumPy's `qr`, which uses LAPACK.
-- **Seysen's reduction** computes $`\mathbf{R}_{11}^{-1}\mathbf{R}_{12}`$ with a triangular
-  solve. BLASter forms the inverse of $`\mathbf{R}_{11}`$ explicitly.
+- **The QR decomposition** is latred's own blocked Householder decomposition, as LAPACK's
+  `dgeqrf`, for up to 128 vectors and, in parallel over blocks of columns, from 512 vectors on
+  several threads. In between, it is faer's [faer], repeated with latred's own whenever faer
+  reports a rank deficiency (see below). BLASter calls NumPy's `qr`, which uses LAPACK.
+- **Seysen's reduction** recurses over the tree of intervals, reduces the two halves of an
+  interval in parallel, and combines them in parallel over blocks of columns, skipping the
+  blocks where nothing changed. It computes $`\mathbf{R}_{11}^{-1}\mathbf{R}_{12}`$ with a
+  triangular solve, where BLASter forms the inverse of $`\mathbf{R}_{11}`$ explicitly, and
+  runs its loop over the tree in Python.
+- **The global update** multiplies only the basis vectors that the global step changed.
+- **The transformation** $`\mathbf{U}`$ is computed only on request.
 
 The rest follows BLASter at commit `a3ce954`: the segments, their alternation, the rounding rules
 (half away from zero in the segments, half to even in the global steps), and the order of the

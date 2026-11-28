@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Faster global steps of the reduction. Exact integer matrix products now run as double-precision
+  products of digit matrices. Seysen's reduction runs in parallel and skips the blocks where
+  nothing changed. Large bases use a parallel QR decomposition. The global update multiplies only
+  the basis vectors that changed.
+- The transformation is computed only on request: `Params::transform` in the library (on by
+  default), `--transform` on the command line. Without it, `Reduction::transform` is the empty
+  matrix.
+
 ## 0.1.0 (2026-11-28)
 
 The first release, of the library `latred` and of the command-line tool `latred-cli`.
