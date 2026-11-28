@@ -27,6 +27,24 @@
 //! The code follows BLASter at commit `a3ce954`, by Léo Ducas, Ludo Pulles and Marc Stevens, under
 //! the MIT license.
 //!
+//! # Example
+//!
+//! ```
+//! use latred::lll::{Params, reduce};
+//! use latred::verify::{VerifyOptions, verify};
+//!
+//! // A q-ary basis of dimension 64, reduced with deep insertions of depth 4.
+//! let b = latred::generate::qary(64, 32, 257, 1)?;
+//! let mut params = Params::default();
+//! params.depth = 4;
+//! let red = reduce(&b, &params)?;
+//! assert_eq!(red.transform.mul(&b)?, red.basis);
+//! // The independent verifier confirms the lattice and the LLL conditions.
+//! let v = verify(&b, &red.basis, Some(&red.transform), &VerifyOptions::default())?;
+//! assert!(v.lattice.is_verified() && v.lll.lll_reduced());
+//! # Ok::<(), latred::Error>(())
+//! ```
+//!
 //! # References
 //!
 //! - \[DPS25\] L. Ducas, L. N. Pulles, M. Stevens. Towards a Modern LLL Implementation.
@@ -64,6 +82,7 @@ const RANK_SEED: u64 = 0x7261_6e6b;
 
 /// The global step of each iteration, difference D4 between \[DPS25\] and the BLASter code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum GlobalStep {
     /// Seysen's reduction \[Sey93, KEF21\], as in \[DPS25, Alg. 2\] and BLASter's command-line tool.
     #[default]

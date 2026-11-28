@@ -9,8 +9,6 @@ repository.workspace = true
 readme = "../../README.md"
 keywords = ["lattice", "lll", "lattice-reduction", "cryptanalysis"]
 categories = ["mathematics", "cryptography"]
-# Not published until the first release is approved.
-publish = false
 
 [package.metadata.docs.rs]
 # Renders the formulas of the documentation, see katex-header.html.

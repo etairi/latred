@@ -6,8 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-# Not published until the first release is approved.
-publish = false
+readme = "../../README.md"
+keywords = ["lattice", "lll", "lattice-reduction", "cli"]
+categories = ["command-line-utilities", "mathematics", "cryptography"]
 
 [[bin]]
 name = "latred"

@@ -2,8 +2,8 @@
 
 ## BLASter
 
-The LLL and deep-LLL reduction in `crates/latred/src/lll` is ported from BLASter, commit
-`a3ce954` (https://github.com/ludopulles/BLASter): the segment kernels from
+The LLL and deep-LLL reduction in the `lll` module of the latred crate (`crates/latred/src/lll`
+in the repository) is ported from BLASter, commit `a3ce954` (https://github.com/ludopulles/BLASter): the segment kernels from
 `core/lattice_reduction.cpp`, Seysen's reduction, size reduction and their tree of intervals from
 `src/blaster/size_reduction.py`, and the main loop from `src/blaster/blaster.py`. BLASter is
 distributed under the following license.

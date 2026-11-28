@@ -1,15 +1,18 @@
 # latred
 
 latred is a Rust library for lattice basis reduction, aiming at a fast implementation of the LLL
-algorithm [LLL82] on multicore machines. Every basis it returns is to be δ-LLL-reduced and to
-come with the unimodular transformation that produced it.
+algorithm [LLL82] on multicore machines. It returns a δ-LLL-reduced basis together with the
+unimodular transformation that produced it, or an error when it cannot.
 
 latred starts from BLASter [DPS25], a proof of concept by Ducas, Pulles and Stevens. BLASter
 combines segmented LLL in the style of Neumaier and Stehlé [NS16], parallel reduction of disjoint
 segments and Seysen's reduction [Sey93] as proposed by Kirchner, Espitau and Fouque [KEF21], and
 dense linear algebra for the global steps. On q-ary lattices that machine precision can handle,
 [DPS25] reports BLASter more than 10× faster than flatter [RH23] and 100× faster than fplll
-[fplll] in dimensions 256 to 1024.
+[fplll] in dimensions 256 to 1024. On the q-ary instance sets of [DPS25], measured on one shared
+128-core AMD EPYC server, latred's LLL and deep-LLL with 8 threads were faster than BLASter with 8
+threads at every dimension from 48 to 1024, and latred's LLL on one thread was faster than fplll
+at every dimension up to 512, the largest that fplll finished.
 
 ## Features
 
@@ -17,14 +20,14 @@ dense linear algebra for the global steps. On q-ary lattices that machine precis
   BLASter [DPS25] on multiple threads. It returns a δ-LLL-reduced basis and the unimodular
   transformation that produced it, or an error when double precision or 64-bit integers do not
   suffice. Every integer operation is exact and checked for overflow. The algorithm, its options
-  and its differences from BLASter are described in [docs/reduction.md](docs/reduction.md).
+  and its differences from BLASter are described in [docs/reduction.md](https://github.com/etairi/latred/blob/main/docs/reduction.md).
 - **Bases in fplll's text format**, which fplll, NTL and flatter also read and write, with 64-bit
   integer entries. Windows line endings and UTF-16 files with a byte order mark are read too.
 - **An independent verifier of reduction results** (`latred verify`, module `verify`). It checks
   that an output basis generates the same lattice as the input, with the transformation when the
   reduction returns one, and otherwise for q-ary inputs by reconstructing it. It also reports how
   far the output satisfies the LLL conditions, exactly in small dimensions. The checks and their
-  error probabilities are described in [docs/verification.md](docs/verification.md).
+  error probabilities are described in [docs/verification.md](https://github.com/etairi/latred/blob/main/docs/verification.md).
 - **Quality measures** (`latred stats`, module `stats`): the Gram–Schmidt profile, its slope, the
   root Hermite factor, the potential and the Gaussian heuristic, computed with BLASter's formulas
   so that the numbers of the two libraries compare directly.
@@ -34,7 +37,7 @@ dense linear algebra for the global steps. On q-ary lattices that machine precis
   `latticegen`, and random unimodular transformations of a basis.
 - **A benchmark harness** (`tools/`) that builds fplll, flatter and BLASter at pinned versions,
   generates the instance sets of [DPS25], and runs and verifies every tool on them. See
-  [docs/benchmarking.md](docs/benchmarking.md).
+  [docs/benchmarking.md](https://github.com/etairi/latred/blob/main/docs/benchmarking.md).
 
 latred is tested on Linux, macOS and Windows, with Rust 1.88 and later.
 
@@ -44,7 +47,13 @@ latred is tested on Linux, macOS and Windows, with Rust 1.88 and later.
   the lattices it can reduce [DPS25, Sec. 5.4]. Beyond that limit it returns an error.
 - Basis entries must fit in 64 bits, and so must those of the transformation.
 - The verifier's lattice check is randomized, and its LLL check is exact only up to rank 64 by
-  default. [docs/verification.md](docs/verification.md#limitations) gives the details.
+  default. [docs/verification.md](https://github.com/etairi/latred/blob/main/docs/verification.md#limitations) gives the details.
+
+## Installation
+
+The library is on crates.io: `cargo add latred`. The command-line tool is the crate `latred-cli`:
+`cargo install latred-cli` installs the `latred` command. Both need Rust 1.88 or later. To build
+from a clone of the repository instead, `cargo build --release` writes `target/release/latred`.
 
 ## Usage
 
@@ -52,11 +61,10 @@ The `latred` command reads and writes bases in fplll's format and prints its res
 of JSON. For example, to reduce a q-ary basis and check the result:
 
 ```sh
-cargo build --release
-target/release/latred gen qary 256 128 829561 --seed 1 > in.lat
-target/release/latred lll in.lat -o out.lat --transform u.lat
-target/release/latred verify --input in.lat --output out.lat --transform u.lat --require lll
-target/release/latred stats out.lat
+latred gen qary 256 128 829561 --seed 1 > in.lat
+latred lll in.lat -o out.lat --transform u.lat
+latred verify --input in.lat --output out.lat --transform u.lat --require lll
+latred stats out.lat
 ```
 
 `latred verify` checks the outputs of other tools as well, such as `fplll in.lat > out.lat`.
@@ -64,20 +72,32 @@ target/release/latred stats out.lat
 `latred verify` exits with status 0 when the required checks pass, 1 when they do not, and 2 on a
 usage error or an input it cannot read. `latred --help` lists the commands and their options.
 
-The API documentation writes its formulas in KaTeX. `cargo docs` builds it with the KaTeX header
-`crates/latred/katex-header.html`, as docs.rs does, and `cargo docs --open` also opens it.
+From Rust:
+
+```rust
+use latred::lll::{Params, reduce};
+
+let b = latred::io::read_matrix_file("in.lat")?;
+let red = reduce(&b, &Params::default())?;
+// red.basis is δ-LLL-reduced, and red.basis = red.transform · b.
+assert_eq!(red.transform.mul(&b)?, red.basis);
+```
+
+The API documentation is on [docs.rs](https://docs.rs/latred) and writes its formulas in KaTeX.
+In a clone, `cargo docs` builds it with the KaTeX header `crates/latred/katex-header.html`, as
+docs.rs does, and `cargo docs --open` also opens it.
 
 ## Credits
 
 latred builds on BLASter [DPS25] by Léo Ducas, Ludo N. Pulles and Marc Stevens, released under the
-MIT license, including its enumeration code by Marc Stevens (MIT). The reduction in
-`crates/latred/src/lll` is ported from BLASter, whose copyright notice and license are in
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). latred uses faer [faer] for dense linear
+MIT license, including its enumeration code by Marc Stevens (MIT). The `lll` module is ported from
+BLASter, whose copyright notice and license are in
+[THIRD-PARTY-NOTICES.md](https://github.com/etairi/latred/blob/main/THIRD-PARTY-NOTICES.md). latred uses faer [faer] for dense linear
 algebra.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](https://github.com/etairi/latred/blob/main/LICENSE).
 
 ## References
 

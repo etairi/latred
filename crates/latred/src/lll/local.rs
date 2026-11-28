@@ -14,6 +14,7 @@
 /// With $`x = \|\pi_i(\mathbf{b}_k)\|^2`$, the two tests differ only when
 /// $`x = \delta R_{ii}^2`$ exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum DeepTest {
     /// Insert when $`\delta R_{ii}^2 > x`$, as in \[DPS25, Alg. 4\].
     #[default]

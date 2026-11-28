@@ -1,0 +1,24 @@
+# Changelog
+
+## 0.1.0 (2026-11-28)
+
+The first release, of the library `latred` and of the command-line tool `latred-cli`.
+
+- LLL and deep-LLL reduction with the segmented algorithm of BLASter [DPS25] on multiple threads
+  (`lll::reduce`, `latred lll`). It returns a δ-LLL-reduced basis and its unimodular
+  transformation, or an error. Every update of the basis and of the transformation is exact and
+  checked for overflow. A final size reduction makes the output δ-LLL-reduced and not only
+  weakly reduced. Options: δ, the segment size, the depth of deep insertions, the thread counts,
+  the global step (Seysen's reduction or size reduction), a log per iteration and the profile of
+  the output. See `docs/reduction.md`.
+- An independent verifier of reduction results (`verify`, `latred verify`): Freivalds' test and a
+  determinant test modulo random primes for the transformation, its reconstruction for q-ary
+  inputs, and the LLL conditions, exactly up to rank 64 by default and in double-double arithmetic
+  above. See `docs/verification.md`.
+- Quality measures with BLASter's formulas (`stats`, `latred stats`), an exact reference LLL
+  (`reference`), test bases (`generate`, `latred gen`), and bases in fplll's text format (`io`).
+- A benchmark harness for latred, fplll, flatter and BLASter (`tools/`). See
+  `docs/benchmarking.md`.
+
+[DPS25] L. Ducas, L. N. Pulles, M. Stevens. Towards a Modern LLL Implementation. ASIACRYPT 2025.
+https://eprint.iacr.org/2025/774
