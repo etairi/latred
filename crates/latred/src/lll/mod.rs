@@ -56,7 +56,7 @@
 
 #[cfg(test)]
 mod bench;
-mod dense;
+pub(crate) mod dense;
 mod global;
 mod local;
 mod qr;

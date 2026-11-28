@@ -18,14 +18,16 @@
 //! - [DPS25] L. Ducas, L. N. Pulles, M. Stevens. Towards a Modern LLL Implementation.
 //!   ASIACRYPT 2025. <https://eprint.iacr.org/2025/774>
 
-use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, MatRef, Par};
 use rayon::prelude::*;
 
+use crate::lll::dense;
 use crate::{Error, Result};
 
 /// The smallest digit size worth splitting into, in bits.
 const MIN_DIGIT_BITS: u32 = 12;
+/// Products of at most this many multiply-adds use 64-bit integer loops when those are exact.
+const SMALL_PRODUCT: usize = 1 << 21;
 /// Rows of the result per parallel task of the integer fallbacks.
 const ROW_BLOCK: usize = 8;
 /// Columns of the result kept in cache together by the integer fallbacks.
@@ -91,6 +93,15 @@ pub(crate) fn mul_shaped(
         out.fill(0);
         return Ok(());
     }
+    let exact_i64 = fits(a_max, b_max, k, 0);
+    // Small products stay in integer loops where those are exact: the first product of the
+    // floating-point library costs a fixed setup (about 70 ms on the server, see `lll::dense`).
+    if exact_i64 && m.saturating_mul(k).saturating_mul(p) <= SMALL_PRODUCT {
+        out.par_chunks_mut(ROW_BLOCK * p)
+            .enumerate()
+            .for_each(|(blk, rows)| mul_block_i64(a, b, k, p, blk * ROW_BLOCK, rows));
+        return Ok(());
+    }
     // beta = 54 - ceil(lg(k a_max)) gives k a_max 2^(beta - 1) <= 2^53.
     let ka = (k as u128) * (a_max as u128);
     let lg = 128 - (ka - 1).leading_zeros();
@@ -98,7 +109,7 @@ pub(crate) fn mul_shaped(
         let beta = 54 - lg;
         return mul_f64(a, b, m, k, p, out, shape, beta, digits(b_max, beta));
     }
-    if fits(a_max, b_max, k, 0) {
+    if exact_i64 {
         out.par_chunks_mut(ROW_BLOCK * p)
             .enumerate()
             .for_each(|(blk, rows)| mul_block_i64(a, b, k, p, blk * ROW_BLOCK, rows));
@@ -185,7 +196,7 @@ fn mul_f64(
                 Shape::Lower => (r0 + nr).min(k),
             };
             let mut c = Mat::<f64>::zeros(nd * p, nr);
-            matmul(
+            dense::matmul(
                 c.as_mut(),
                 Accum::Replace,
                 dm.submatrix(0, 0, nd * p, keff),
