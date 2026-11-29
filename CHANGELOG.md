@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+Reductions now return different bases than 0.1.x for many inputs: still δ-LLL-reduced bases of the
+same lattice, verified as before, but not the same ones.
+
+- `lll::reduce` reverses q-ary bases whose q-vectors come last, the layout of fplll's
+  `latticegen` and of `generate::qary`, as `latred lll` and BLASter do: in that order double
+  precision runs out sooner. `Params::order` (`InputOrder::Auto` by default, or
+  `InputOrder::AsGiven`) controls it, `Reduction::reversed` reports it, and the transformation
+  refers to the input as given. `latred lll` now reverses exactly these bases, where it used to
+  reverse every basis whose last row has a single nonzero entry.
+- Faster and more accurate iterations: after the local step, the R-factor is updated through the
+  segments' transformations instead of computed with a second QR decomposition, which in double
+  precision lost much of the accuracy of the small Gram–Schmidt norms.
+- Faster reduction of bases that start with multiples of coordinate vectors, such as q-ary bases
+  with their q-vectors first: those vectors stay out of the QR decompositions and the global
+  steps while they are unchanged.
+- The transformation of a square q-ary basis is computed once from the reduced basis.
+- The segment size is chosen from the dimension by default: `Params::segment` is now 0, which
+  takes 64 below 512 vectors, 96 below 2048 and 128 from there on, and repeats a reduction with 64
+  when the larger segments run out of precision. `Reduction::segment` reports the size used, and
+  `latred lll --segment` defaults to 0. Setting `segment` to a size keeps it fixed.
+- The final size reduction runs column by column, and its check of the |μᵢⱼ| includes its
+  rounding error. The recursive size reduction used before can compute an R-factor that drifts
+  from the transformation it applies, so that a basis that is not size-reduced passes the check.
+  This was seen during development, not in outputs of 0.1.x.
+- The global update skips the zero part of the transformation of the basis vectors that the local
+  steps have not reached yet.
+
 ## 0.1.2 (2026-11-29)
 
 - Faster local reductions. The segment kernels keep the transformation in double precision while

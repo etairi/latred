@@ -43,6 +43,8 @@ def next_prime(n):
 SETS = {
     "S1": [(n, next_prime(2 ** (n // 8))) for n in range(48, 241, 16)],
     "S2": [(128, 631), (256, 829561), (512, 968665207), (1024, 968665207)],
+    # S2 extended to n = 2048 with the same modulus (not in [DPS25]).
+    "S2X": [(2048, 968665207)],
 }
 SEEDS = list(range(10))
 

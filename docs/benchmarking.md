@@ -20,7 +20,7 @@ ignores.
 
 ## Instance sets
 
-Both sets hold q-ary bases from `latticegen -randseed s q n n/2 q q`, for the seeds
+All sets hold q-ary bases from `latticegen -randseed s q n n/2 q q`, for the seeds
 $`s = 0, \dots, 9`$, kept as `latticegen` writes them, with the $`n/2`$ vectors $`q\,\mathbf{e}_j`$
 last.
 
@@ -28,6 +28,7 @@ last.
 |---|---|---|
 | S1 [DPS25, Sec. 5.2] | 48, 64, …, 240 | the smallest prime above $`2^{n/8}`$ |
 | S2 [DPS25, Sec. 5.3] | 128, 256, 512, 1024 | 631, 829561, 968665207, 968665207 |
+| S2X, S2 extended | 2048 | 968665207 |
 
 ## Runs
 
@@ -41,14 +42,15 @@ python3 tools/bench/run.py --set S2 --tool latred --threads 16 --depth 4 --cpus 
 The tools run with their defaults:
 
 - fplll: `fplll FILE`, which is LLL with $`\delta = 0.99`$ and $`\eta = 0.51`$, on one thread.
-- flatter: `flatter FILE OUT` with `OMP_NUM_THREADS` set to `--threads`, and `-alpha 0.043` at
-  $`n = 1024`$, as in [DPS25, Fig. 6].
+- flatter: `flatter FILE OUT` with `OMP_NUM_THREADS` set to `--threads`, and `-alpha 0.043` from
+  $`n = 1024`$ on, as in [DPS25, Fig. 6] at $`n = 1024`$.
 - BLASter: `python src/app.py -i FILE -o OUT -j THREADS -v`, which uses Seysen's reduction and
   segments of 64 vectors. Its BLAS library has its own threads, which `--blas-threads` sets
   through `OPENBLAS_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS` and `MKL_NUM_THREADS`. It defaults to
   `--threads`. The runs of [DPS25] used one BLAS thread.
 - latred: `latred lll FILE -o OUT -j THREADS -v`, which uses Seysen's reduction, segments of 64
-  vectors and a final size reduction, see [reduction.md](reduction.md).
+  to 128 vectors chosen from the dimension and a final size reduction, see
+  [reduction.md](reduction.md).
 
 `--depth D` runs BLASter or latred with deep insertions of depth $`D`$. `--extra` passes more
 options to them, for example `--extra="--global size"` for latred, and `--tag` names such a

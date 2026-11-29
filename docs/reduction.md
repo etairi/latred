@@ -14,7 +14,7 @@ latred verify --input in.lat --output out.lat --transform u.lat --require lll
 
 ## Algorithm
 
-Let $`\ell`$ be the segment size, 64 by default as in [DPS25] (see
+Let $`\ell`$ be the segment size, chosen from the dimension by default (see
 [Segment size](#segment-size)). Each iteration [DPS25, Alg. 2]
 
 1. computes the R-factor of the basis with a Householder QR decomposition in double precision,
@@ -22,11 +22,21 @@ Let $`\ell`$ be the segment size, 64 by default as in [DPS25] (see
    $`\ell/2`$ in odd iterations and at index 0 in even ones,
 3. LLL-reduces each segment on its diagonal block of the R-factor, all segments in parallel,
    with size reduction column by column and Givens rotations for the swaps [DPS25, Alg. 3],
-4. applies the integer transformations of the segments to the basis and to $`\mathbf{U}`$,
-5. computes the R-factor again and reduces it globally, with Seysen's reduction
-   [Sey93, KEF21] by default [DPS25, Alg. 1], or with size reduction [DPS25, App. A],
+4. applies the integer transformations of the segments to the basis, to $`\mathbf{U}`$ and to
+   the R-factor (see below),
+5. reduces the R-factor globally, with Seysen's reduction [Sey93, KEF21] by default
+   [DPS25, Alg. 1], or with size reduction [DPS25, App. A],
 6. applies that transformation, and stops once Lovász' condition
    $`\delta R_{ii}^2 \le R_{i,i+1}^2 + R_{i+1,i+1}^2`$ holds at every index.
+
+In step 4, [DPS25] and BLASter compute the R-factor again with a second QR decomposition. latred
+updates it instead. In the column convention the local step replaces the basis
+$`\mathbf{B} = \mathbf{Q}\mathbf{R}`$ by $`\mathbf{B}\mathbf{V}^T`$, with $`\mathbf{V}`$ block
+diagonal, one block per segment. $`\mathbf{R}\mathbf{V}^T`$ is then block upper triangular, and a
+QR decomposition of each diagonal block, applied to its block row, makes it triangular again. This
+costs about $`3 n^2 \ell`$ operations against $`\tfrac{4}{3} n^3`$ for a QR decomposition of a
+square basis, and it is much more accurate (see [Issues found](#issues-found)). One QR
+decomposition per iteration remains, after the global step, when the basis is well conditioned.
 
 With `--depth d`, step 3 uses deep insertions of depth $`d`$ in the segments [DPS25, Alg. 4],
 which gives stronger bases. [DPS25] uses $`d = 4`$. The stopping rule stays Lovász' condition, as
@@ -40,25 +50,35 @@ condition depends on, so the condition still holds afterwards. Both conditions a
 size-reduced R-factor before the basis is returned. `--weak` skips this step and returns BLASter's
 weakly reduced output.
 
-Before the reduction, `latred lll` reverses a basis whose last row has a single nonzero entry, a
-q-ary basis in the layout of fplll's `latticegen` with its q-vectors last, as BLASter does.
-`--no-reverse` keeps the order. The transformation written with `--transform` refers to the
-input as given. The library's `lll::reduce` keeps the order it is given, so reverse such bases
-first (`IntMatrix::reverse_rows`), including those of `generate::qary`: in the given order, the
-Gram–Schmidt norms span more bits and double precision runs out sooner. At dimension 1024 with a
-30-bit modulus, every basis tried failed with a `Precision` error in the given order and reduced
-in the reversed one. At dimension 512 the reversed order was faster, and it is the order in which
-segments larger than 64 stayed within double precision (see [Segment size](#segment-size)).
-The transformation of the reversed basis $`\mathbf{P}\mathbf{B}`$ is $`\mathbf{U}`$, and that of
-$`\mathbf{B}`$ is $`\mathbf{U}\mathbf{P}`$: reverse the order of the entries in each row of
-$`\mathbf{U}`$.
+Before the reduction, a q-ary basis with its q-vectors $`q\,\mathbf{e}_j`$ after all the other
+vectors, the layout of fplll's `latticegen` and of `generate::qary`, is reversed, as BLASter
+reverses it (`Params::order`, `InputOrder::Auto` by default; `Reduction::reversed` tells whether
+it happened). In the given order, the Gram–Schmidt norms of such a basis rise from 1 to $`q`$,
+they span more bits, and double precision runs out sooner: at dimension 1024 with a 30-bit modulus,
+every basis tried failed with a `Precision` error in the given order and reduced in the reversed
+one. `InputOrder::AsGiven`, and `--no-reverse` for `latred lll`, keep the order. The
+transformation refers to the input as given either way: that of the reversed basis
+$`\mathbf{P}\mathbf{B}`$ is $`\mathbf{U}`$, and that of $`\mathbf{B}`$ is
+$`\mathbf{U}\mathbf{P}`$.
+
+Leading vectors that are multiples of distinct coordinate vectors, such as the q-vectors of a
+reversed q-ary basis, take no part in the QR decompositions and the global steps for as long as
+the local steps leave them unchanged. Their Gram–Schmidt vectors are the coordinate vectors, so
+their part of the R-factor is known exactly, and the global step reduces the other vectors against
+them by reducing the corresponding coordinates modulo their entries. On q-ary bases of dimension
+1024 and more with a 30-bit modulus, a large part of the q-vectors stays unchanged until the end.
+
+For a square q-ary basis, $`\mathbf{U}`$ is computed once from the reduced basis instead of being
+updated in every iteration: a vector $`\mathbf{v}`$ of the lattice is $`\mathbf{u}\mathbf{B}`$
+for the $`\mathbf{u}`$ whose entries are the coordinates of $`\mathbf{v}`$ at the identity
+columns and $`(v_j - \sum_i v_i a_{ij}) / q`$ at the q-columns.
 
 ## Options
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--delta` | 0.99 | the factor $`\delta \in (1/4, 1)`$ of Lovász' condition |
-| `-L`, `--segment` | 64 | the segment size $`\ell \ge 2`$ |
+| `-L`, `--segment` | 0 | the segment size $`\ell \ge 2`$, or 0 to choose it from the dimension |
 | `-d`, `--depth` | 0 | the depth of deep insertions, 0 for LLL |
 | `-j`, `--threads` | 0 | the number of threads, 0 for one per core |
 | `--linalg-threads` | 1 | the threads of the QR decompositions and of the global step's products and solves, 0 for all of them |
@@ -126,8 +146,12 @@ basis.
   coefficients, skip the division in size-reduction tests whose coefficient is certainly 0, and
   run as AVX2 code on x86-64 processors that have it. BLASter updates 64-bit integers once per
   coefficient.
+- **The R-factor after the local step** is updated through the segments' transformations instead
+  of computed with a second QR decomposition (see [Algorithm](#algorithm)), and leading multiples
+  of coordinate vectors stay out of the QR decompositions and the global steps.
 - **The global update** multiplies only the basis vectors that the global step changed.
-- **The transformation** $`\mathbf{U}`$ is computed only on request.
+- **The transformation** $`\mathbf{U}`$ is computed only on request, and for square q-ary bases
+  once at the end.
 
 The rest follows BLASter at commit `a3ce954`: the segments, their alternation, the rounding rules
 (half away from zero in the segments, half to even in the global steps), and the order of the
@@ -136,19 +160,42 @@ global steps over the same tree of intervals.
 ## Segment size
 
 Larger segments do more of the work in the parallel local reductions and leave fewer iterations,
-each with two QR decompositions and a global step. [DPS25, Fig. 7] found $`\ell = 96`$ faster
-than $`\ell = 64`$ at dimensions 512 and 1024. Larger segments also need more precision. On
-q-ary bases of dimension 512 and 1024 with a 30-bit modulus, reversed as `latred lll` reverses
-them, $`\ell = 80`$ was faster than 64 and reduced every basis tried. $`\ell = 96`$ failed in
-most runs at dimension 512 and $`\ell = 128`$ in all of them: the global step met rounding
-coefficients beyond $`2^{53}`$, and latred returned a `Precision` error. BLASter, which does not
-check these coefficients, failed in one of four runs with $`\ell = 96`$. In the order of fplll's
-`latticegen`, with the q-vectors last, $`\ell = 80`$ failed on every basis of dimension 512
-tried, where 64 reduced them all. The default therefore stays 64. `--segment 80` can pay off for
-large q-ary bases in the reversed order. Below dimension 512, larger segments were not faster.
+each with a QR decomposition and a global step. [DPS25, Fig. 7] found $`\ell = 96`$ faster than
+$`\ell = 64`$ at dimensions 512 and 1024. Larger segments also need more precision. By default
+(`Params::segment` 0, `--segment 0`), latred takes $`\ell = 64`$ below dimension 512, 96 below
+2048 and 128 from there on, and `Reduction::segment` reports the size used. On q-ary bases of
+dimension 512 to 2048 with a 30-bit modulus, in the reversed order, these sizes needed about half
+as many iterations as 64, every basis tried was reduced, and LLL was 1.2 to 2.3 times faster;
+below 512, larger segments were slower. Before the R-factor was updated through the local step
+instead of computed again, $`\ell = 96`$ failed on some of these bases with rounding coefficients
+beyond $`2^{53}`$. In the order of fplll's `latticegen`, with the q-vectors last, $`\ell = 96`$
+still fails at dimension 512, where 64 succeeds. A reduction with the default whose larger segments
+run out of precision is therefore repeated with $`\ell = 64`$, which costs the time of the first
+attempt. A segment size given explicitly is used as it is.
 
 ## Issues found
 
+- **The recursive size reduction's R-factor can drift from its transformation.** The size
+  reduction of [DPS25, App. A] applies, for each pair of halves of an interval, coefficients
+  relative to the already reduced left half to the R-factor in double precision, and composes the
+  transformation exactly. Where those coefficients are large and the composed ones small, the
+  update of the R-factor cancels. On a q-ary basis of dimension 2048 reduced with deep insertions,
+  the R-factor it computed showed every $`|\mu_{ij}|`$ at most 0.503, while the basis it returned
+  had 0.523, and a development version of latred returned that basis as reduced. The final size
+  reduction now runs column by column, each column with Babai's nearest plane against the R-factor
+  as given, so that its intermediate values are partial sums of the result, and the bound on the
+  $`|\mu_{ij}|`$ is checked with their rounding error added.
+- **The second QR decomposition of each iteration is inaccurate.** After the local step, the basis
+  vectors can be long compared with their Gram–Schmidt norms, since the segments are reduced
+  independently, and a Householder QR decomposition in double precision has a relative error of
+  order $`\varepsilon \sum_i (\lVert\mathbf{b}_i\rVert / R_{ii}) |R_{ij}|`$ in $`R_{jj}`$.
+  Compared with a decomposition in double-double precision, on q-ary bases of dimension 512 and
+  1024 with a 30-bit modulus, some diagonal entries came out wrong by up to 4.3 times their value
+  in the first iterations, and by 1 to 9 percent from the tenth iteration on. Seysen's reduction
+  then runs on that R-factor. The R-factor updated through the segments' transformations stayed
+  within $`10^{-4}`$ of the double-double one, relative to the diagonal, on the diagonal and in the
+  segments' blocks, about the accuracy of the QR decomposition of the well-conditioned basis that
+  it starts from.
 - **faer's QR decomposition estimates the rank.** It treats a column whose new diagonal entry is
   below about $`16 (d - k) \varepsilon`$ times the norm of the previous columns as dependent and
   leaves it out. Midway through reducing a q-ary basis of dimension 1024 with a 30-bit modulus,
@@ -180,8 +227,8 @@ large q-ary bases in the reversed order. Below dimension 512, larger segments we
   bounds the lattices latred can reduce. [DPS25, Sec. 5.4] maps this region for q-ary lattices.
   Outside it, latred returns a `Precision` or `Overflow` error rather than a wrong result.
 - **64-bit integers.** Basis entries, and those of $`\mathbf{U}`$, must fit in 64 bits.
-- **The transformation is always computed**, which costs as much as updating the basis when
-  the basis is square.
+- **The transformation**, when requested and the basis is not q-ary, costs as much as updating the
+  basis when the basis is square.
 
 ## References
 

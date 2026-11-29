@@ -6,8 +6,9 @@
 
 How the tools are called:
 - fplll: `fplll FILE`, its defaults (LLL with delta = 0.99, eta = 0.51), single-threaded.
-- flatter: `flatter FILE OUT` with OMP_NUM_THREADS = threads. At n = 1024 with `-alpha 0.043`,
-  as in [DPS25, Fig. 6], since flatter returns those bases unchanged by default.
+- flatter: `flatter FILE OUT` with OMP_NUM_THREADS = threads. From n = 1024 on with
+  `-alpha 0.043`, as in [DPS25, Fig. 6] at n = 1024, since flatter returns those bases unchanged
+  by default.
 - blaster: `python src/app.py -i FILE -o OUT -j threads -v`, its defaults (Seysen's reduction,
   segments of 64), with the BLAS thread variables set to --blas-threads. The paper's runs used 1.
   With --depth, deep-LLL of that depth (`--depth D`).
@@ -91,7 +92,7 @@ def tool_command(tool, inst, out, n, threads, depth=0, extra=()):
         return [str(OPT / "bin" / "fplll"), str(inst)], True, ""
     if tool == "flatter":
         cmd, note = [str(OPT / "bin" / "flatter")], ""
-        if n == 1024:
+        if n >= 1024:
             cmd += ["-alpha", "0.043"]
             note = "alpha 0.043 as in [DPS25, Fig. 6]"
         return cmd + [str(inst), str(out)], False, note
