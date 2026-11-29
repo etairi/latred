@@ -116,9 +116,8 @@ fn store_block(w: &mut [i64], n: usize, r0: usize, c0: usize, x: MatRef<'_, f64>
 }
 
 /// The base cases: $`\mathbf{b}_{i+1} \gets \mathbf{b}_{i+1} - \lfloor R_{i,i+1} / R_{ii} \rceil
-/// \mathbf{b}_i`$.
-fn base_cases(r: &mut Mat<f64>, w: &mut [i64], base: &[usize]) -> Result<()> {
-    let n = r.nrows();
+/// \mathbf{b}_i`$, where the columns of `w` are `n` apart.
+fn base_cases(r: &mut MatMut<'_, f64>, w: &mut [i64], n: usize, base: &[usize]) -> Result<()> {
     for &i in base {
         let u = round_coefficient(-(r[(i, i + 1)] / r[(i, i)]))?;
         w[(i + 1) * n + i] = u as i64;
@@ -176,14 +175,24 @@ fn mul_w11_in_place(w: &mut [i64], n: usize, i: usize, j: usize, k: usize) -> Re
 /// Seysen-reduces the R-factor `r` in place \[DPS25, Alg. 1\] and writes the transformation into
 /// `w`, so that the new `r` is the old one times $`\mathbf{W}`$.
 ///
+/// `r` is $`m \times m`$, possibly a diagonal block of a larger R-factor, `ranges` are those of
+/// order $`m`$, and `w` holds the block's transformation from its first entry on, with columns
+/// `stride` entries apart, so that entry $`(i, j)`$ of the block is `w[j * stride + i]`.
+///
 /// It recurses over the same tree of intervals as BLASter's iterative version. The two halves of
 /// an interval are reduced in parallel, and the step that combines them runs in parallel over
 /// blocks of columns, each block with sequential products and solves.
-pub(crate) fn seysen(r: &mut Mat<f64>, w: &mut [i64], ranges: &Ranges, par: Par) -> Result<()> {
-    let n = r.nrows();
+pub(crate) fn seysen(
+    r: MatMut<'_, f64>,
+    w: &mut [i64],
+    stride: usize,
+    ranges: &Ranges,
+    par: Par,
+) -> Result<()> {
+    let m = r.nrows();
     let mids: HashMap<(usize, usize), usize> =
         ranges.ranges.iter().map(|&(i, j, k)| ((i, k), j)).collect();
-    seysen_node(r.as_mut(), w, n, 0, n, &mids, par)
+    seysen_node(r, w, stride, 0, m, &mids, par)
 }
 
 /// Intervals at least this long reduce their two halves in parallel.
@@ -342,15 +351,16 @@ fn combine(
 }
 
 /// Size-reduces the R-factor `r` in place \[DPS25, App. A\] and writes the transformation into
-/// `w`, so that afterwards $`|R_{ij}| \le |R_{ii}|/2`$ up to rounding for all $`i < j`$.
+/// `w`, so that afterwards $`|R_{ij}| \le |R_{ii}|/2`$ up to rounding for all $`i < j`$. The
+/// arguments are as for [`seysen`].
 pub(crate) fn size_reduce(
-    r: &mut Mat<f64>,
+    mut r: MatMut<'_, f64>,
     w: &mut [i64],
+    n: usize,
     ranges: &Ranges,
     par: Par,
 ) -> Result<()> {
-    let n = r.nrows();
-    base_cases(r, w, &ranges.base)?;
+    base_cases(&mut r, w, n, &ranges.base)?;
     for &(i, j, k) in &ranges.ranges {
         let (m1, m2) = (j - i, k - j);
         // T = R12 U22.
@@ -359,7 +369,7 @@ pub(crate) fn size_reduce(
         matmul(
             t.as_mut(),
             Accum::Replace,
-            r.as_ref().submatrix(i, j, m1, m2),
+            r.rb().submatrix(i, j, m1, m2),
             u22.as_ref(),
             1.0,
             par,
@@ -367,17 +377,78 @@ pub(crate) fn size_reduce(
         // U12', S12 = NearestPlane(S11, T).
         let mut u12 = Mat::<f64>::zeros(m1, m2);
         nearest_plane(
-            r.as_ref().submatrix(i, i, m1, m1),
+            r.rb().submatrix(i, i, m1, m1),
             t.as_mut(),
             u12.as_mut(),
             par,
         )?;
-        r.as_mut().submatrix_mut(i, j, m1, m2).copy_from(t.as_ref());
+        r.rb_mut().submatrix_mut(i, j, m1, m2).copy_from(t.as_ref());
         // U12 = U11 U12'.
         store_block(w, n, i, j, u12.as_ref());
         mul_w11_in_place(w, n, i, j, k)?;
     }
     Ok(())
+}
+
+/// Size-reduces the R-factor `r` column by column, each column with Babai's nearest plane
+/// algorithm against the R-factor as given, all columns in parallel, and writes the coefficients
+/// into `w` (arguments as for [`seysen`]). Returns a bound on the rounding error of the new
+/// $`R_{ij} / R_{ii}`$.
+///
+/// Unlike [`size_reduce`], whose recursion applies coefficients relative to already reduced blocks
+/// to the R-factor in double precision while it composes the transformation exactly, every
+/// intermediate value here is a partial sum of the new R-factor $`\mathbf{R}\mathbf{W}`$, so the
+/// result stays consistent with $`\mathbf{W}`$. With $`\rho_i = \max_k |R_{ik}| / R_{ii}`$ and
+/// the coefficients $`u`$ of column $`j`$, the error of entry $`(i, j)`$ relative to $`R_{ii}`$
+/// is below $`m \varepsilon \rho_i (1 + \sum |u|)`$, and the returned bound is the largest of
+/// these.
+pub(crate) fn size_reduce_columns(
+    mut r: MatMut<'_, f64>,
+    w: &mut [i64],
+    stride: usize,
+) -> Result<f64> {
+    let m = r.nrows();
+    if m < 2 {
+        return Ok(0.0);
+    }
+    let r0 = r.rb().to_owned();
+    let rho: Vec<f64> = (0..m)
+        .map(|i| (i..m).map(|k| r0[(i, k)].abs()).fold(0.0, f64::max) / r0[(i, i)])
+        .collect();
+    let rho_max = rho.iter().copied().fold(0.0, f64::max);
+    // Column j of the result, its coefficients, and 1 + the sum of their absolute values.
+    let cols: Vec<(Vec<f64>, Vec<i64>, f64)> = (1..m)
+        .into_par_iter()
+        .map(|j| {
+            let mut t = r0.col_as_slice(j)[..j].to_vec();
+            let mut u = vec![0i64; j];
+            let mut total = 1.0f64;
+            for i in (0..j).rev() {
+                let y = round_coefficient(-(t[i] / r0[(i, i)]))?;
+                if y != 0.0 {
+                    for (a, &x) in t[..=i].iter_mut().zip(&r0.col_as_slice(i)[..=i]) {
+                        *a += y * x;
+                    }
+                    u[i] = y as i64;
+                    total += y.abs();
+                }
+            }
+            Ok((t, u, total))
+        })
+        .collect::<Result<_>>()?;
+    let mut bound = 0.0f64;
+    for (q, (t, u, total)) in cols.into_iter().enumerate() {
+        let j = q + 1;
+        r.rb_mut()
+            .col_mut(j)
+            .subrows_mut(0, j)
+            .iter_mut()
+            .zip(&t)
+            .for_each(|(x, &y)| *x = y);
+        w[j * stride..j * stride + j].copy_from_slice(&u);
+        bound = bound.max(m as f64 * f64::EPSILON * rho_max * total);
+    }
+    Ok(bound)
 }
 
 /// Babai's nearest plane algorithm on all columns of `t` at once \[DPS25, Alg. 6\], iteratively:
@@ -574,7 +645,7 @@ mod tests {
             for i in 0..n {
                 w[i * n + i] = 1;
             }
-            size_reduce(&mut r, &mut w, &reduction_ranges(n), Par::Seq).unwrap();
+            size_reduce(r.as_mut(), &mut w, n, &reduction_ranges(n), Par::Seq).unwrap();
             check_transform(&r0, &r, &w);
             assert!(
                 max_mu(r.as_ref()) <= 0.5 + 1e-9,
@@ -597,7 +668,7 @@ mod tests {
                 w[i * n + i] = 1;
             }
             let rg = reduction_ranges(n);
-            seysen(&mut r, &mut w, &rg, Par::Seq).unwrap();
+            seysen(r.as_mut(), &mut w, n, &rg, Par::Seq).unwrap();
             check_transform(&r0, &r, &w);
             // [DPS25, Def. 1]: |(R11^-1 R12)_ab| <= 1/2 for every triple, and the base cases are
             // size-reduced. With Remark 2, the superdiagonal is size-reduced.

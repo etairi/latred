@@ -27,11 +27,13 @@ use crate::{Error, Result};
 
 /// The panel width.
 const BLOCK: usize = 32;
-/// The largest rank decomposed without faer.
+/// The largest number of vectors decomposed without faer.
 const SMALL_N: usize = 128;
-/// The smallest rank from which latred's own decomposition runs in parallel instead of faer's:
-/// with 8 threads on the server, 1.1 times faster than faer on one thread at 512, 1.8 times at
-/// 1024 and 2.7 times at 2048, and slower below 512.
+/// The smallest number of vectors from which latred's own decomposition runs in parallel instead
+/// of faer's: with 8 threads on the server, 1.1 times faster than faer on one thread at 512, 1.8
+/// times at 1024 and 2.7 times at 2048, and slower below 512. Both bounds apply to the whole basis,
+/// also when a head is skipped: choosing by the size of the decomposed block instead made the
+/// decompositions at dimension 512 slower (0.93 s against 0.79 s per reduction, server).
 const OWN_PAR_N: usize = 512;
 
 /// faer's buffers.
@@ -139,9 +141,10 @@ impl Qr {
         }
     }
 
-    fn load(&mut self, basis: &[i64]) {
+    /// Loads basis vectors `from..` into the columns of `a`.
+    fn load(&mut self, basis: &[i64], from: usize) {
         let d = self.d;
-        for j in 0..self.n {
+        for j in from..self.n {
             let col = self.a.col_as_slice_mut(j);
             for (x, &y) in col.iter_mut().zip(&basis[j * d..(j + 1) * d]) {
                 *x = y as f64;
@@ -151,37 +154,52 @@ impl Qr {
 
     /// Writes the R-factor of the basis whose rows are `basis` (row-major $`n \times d`$) into
     /// the $`n \times n`$ matrix `r`, with a nonnegative diagonal and zeros below it.
+    #[cfg(test)]
     pub fn r_factor(&mut self, basis: &[i64], r: &mut Mat<f64>) -> Result<()> {
-        let n = self.n;
-        self.load(basis);
+        self.r_factor_skip(basis, 0, r)
+    }
+
+    /// [`r_factor`](Self::r_factor) for a basis whose first `skip` vectors are
+    /// $`c_i \mathbf{e}_i`$ with $`c_i \ne 0`$: their Gram–Schmidt vectors are the coordinate
+    /// vectors, so the R-factor is $`|c_i|`$ on their diagonal and the coordinates of the later
+    /// vectors, signed like $`c_i`$, in their rows, and only the trailing block, the later
+    /// vectors without their first `skip` coordinates, is decomposed.
+    pub fn r_factor_skip(&mut self, basis: &[i64], skip: usize, r: &mut Mat<f64>) -> Result<()> {
+        let (n, d) = (self.n, self.d);
+        if skip >= n {
+            return self.extract(basis, n, r);
+        }
+        self.load(basis, skip);
         let full_rank = match &mut self.faer {
             Some(f) => {
                 let info = qr_in_place(
-                    self.a.as_mut(),
-                    f.h.as_mut(),
+                    self.a
+                        .as_mut()
+                        .submatrix_mut(skip, skip, d - skip, n - skip),
+                    f.h.as_mut().subcols_mut(0, (n - skip).min(d - skip)),
                     self.par,
                     MemStack::new(&mut f.mem),
                     Default::default(),
                 );
-                info.rank == n.min(self.d)
+                info.rank == (n - skip).min(d - skip)
             }
             None => false,
         };
         if !full_rank {
             if self.faer.is_some() {
-                self.load(basis);
+                self.load(basis, skip);
             }
-            self.factor();
+            self.factor_with(BLOCK, skip);
         }
-        self.extract(r)
+        self.extract(basis, skip, r)
     }
 
     /// [`r_factor`](Self::r_factor) with latred's own decomposition only.
     #[cfg(test)]
     pub fn r_factor_own(&mut self, basis: &[i64], r: &mut Mat<f64>) -> Result<()> {
-        self.load(basis);
-        self.factor();
-        self.extract(r)
+        self.load(basis, 0);
+        self.factor_with(BLOCK, 0);
+        self.extract(basis, 0, r)
     }
 
     /// [`r_factor_own`](Self::r_factor_own) with panels of `block` columns, for benchmarks.
@@ -192,26 +210,37 @@ impl Qr {
         r: &mut Mat<f64>,
         block: usize,
     ) -> Result<()> {
-        self.load(basis);
-        self.factor_with(block);
-        self.extract(r)
+        self.load(basis, 0);
+        self.factor_with(block, 0);
+        self.extract(basis, 0, r)
     }
 
-    /// Copies the R-factor from `a` into `r`, with a nonnegative diagonal and zeros below it.
-    fn extract(&self, r: &mut Mat<f64>) -> Result<()> {
-        let n = self.n;
+    /// Writes the R-factor into `r`, with a nonnegative diagonal and zeros below it: the first
+    /// `skip` rows from `basis` (see [`r_factor_skip`](Self::r_factor_skip)), the others from
+    /// the decomposition in `a`.
+    fn extract(&self, basis: &[i64], skip: usize, r: &mut Mat<f64>) -> Result<()> {
+        let (n, d) = (self.n, self.d);
         for j in 0..n {
+            let dst = r.col_as_slice_mut(j);
+            if j < skip {
+                dst.fill(0.0);
+                dst[j] = (basis[j * d + j] as f64).abs();
+                continue;
+            }
             let src = &self.a.col_as_slice(j)[..=j];
-            if !src.iter().all(|x| x.is_finite()) {
+            if !src[skip..].iter().all(|x| x.is_finite()) {
                 return Err(Error::Precision(
                     "non-finite value in the QR decomposition".into(),
                 ));
             }
-            let dst = r.col_as_slice_mut(j);
-            dst[..=j].copy_from_slice(src);
+            for (i, x) in dst[..skip].iter_mut().enumerate() {
+                let c = basis[j * d + i] as f64;
+                *x = if basis[i * d + i] < 0 { -c } else { c };
+            }
+            dst[skip..=j].copy_from_slice(&src[skip..]);
             dst[j + 1..].fill(0.0);
         }
-        for i in 0..n {
+        for i in skip..n {
             if r[(i, i)] < 0.0 {
                 for j in i..n {
                     r[(i, j)] = -r[(i, j)];
@@ -221,20 +250,16 @@ impl Qr {
         Ok(())
     }
 
-    /// Overwrites `a` with its R-factor on and above the diagonal, and with the Householder
-    /// vectors below it.
-    fn factor(&mut self) {
-        self.factor_with(BLOCK);
-    }
-
-    /// [`factor`](Self::factor) with panels of `block` columns. (Grouping panels into wider
-    /// super-panels that update the columns after them in one pass did not help: with 8 threads,
-    /// panels of 32 alone were as fast as any grouping up to n = 2048.)
-    fn factor_with(&mut self, block: usize) {
+    /// Overwrites the trailing block of `a`, rows and columns from `skip` on, with its R-factor on
+    /// and above the diagonal and with the Householder vectors below it, with panels of `block`
+    /// columns. (Grouping panels into wider super-panels that update the columns after them in
+    /// one pass did not help: with 8 threads, panels of 32 alone were as fast as any grouping up
+    /// to n = 2048.)
+    fn factor_with(&mut self, block: usize, skip: usize) {
         let (n, d, par) = (self.n, self.d, self.par);
         let mut tau = vec![0.0; block];
         let mut v = vec![0.0; d];
-        for j0 in (0..n).step_by(block) {
+        for j0 in (skip..n).step_by(block) {
             let jb = block.min(n - j0);
             // Factor the panel column by column.
             for (k, t) in tau.iter_mut().enumerate().take(jb) {

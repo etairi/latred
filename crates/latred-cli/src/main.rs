@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use latred::lll::{DeepTest, GlobalStep, Params, Reduction, reduce_with};
+use latred::lll::{DeepTest, GlobalStep, InputOrder, Params, Reduction, reduce_with};
 use latred::stats::{Quality, log_potential, quality, rhf, slope};
 use latred::verify::{
     LatticeCheck, LllConditions, LllReport, TransformSource, VerifyOptions, lll_report,
@@ -97,8 +97,9 @@ struct LllArgs {
     /// Lovász parameter δ.
     #[arg(long, default_value_t = 0.99)]
     delta: f64,
-    /// Segment size ℓ.
-    #[arg(short = 'L', long, default_value_t = 64)]
+    /// Segment size ℓ, or 0 to choose it from the dimension (64 below 512, 96 below 2048, 128 from
+    /// there on, and again with 64 if that runs out of precision).
+    #[arg(short = 'L', long, default_value_t = 0)]
     segment: usize,
     /// Depth of deep insertions in the segments, 0 for LLL.
     #[arg(short, long, default_value_t = 0)]
@@ -119,8 +120,8 @@ struct LllArgs {
     /// size-reduced.
     #[arg(long)]
     weak: bool,
-    /// Keep the order of the input. By default a basis whose last row has a single nonzero entry,
-    /// a q-ary basis with its q-vectors last, is reversed first, as BLASter does.
+    /// Keep the order of the input. By default a q-ary basis with its q-vectors last, as
+    /// latticegen writes it, is reversed first, as BLASter does.
     #[arg(long)]
     no_reverse: bool,
     /// Write one CSV line per iteration: iteration, wall time, rhf, slope, potential.
@@ -253,13 +254,13 @@ fn write_basis(path: Option<&PathBuf>, m: &IntMatrix) -> Result<(), String> {
 }
 
 fn run_lll(a: LllArgs) -> Result<(), String> {
-    let mut b = read_basis(&a.input)?;
-    let n = b.nrows();
-    let reverse = !a.no_reverse && n > 1 && b.row(n - 1).iter().filter(|&&x| x != 0).count() == 1;
-    if reverse {
-        b.reverse_rows();
-    }
+    let b = read_basis(&a.input)?;
     let mut p = Params::default();
+    p.order = if a.no_reverse {
+        InputOrder::AsGiven
+    } else {
+        InputOrder::Auto
+    };
     p.delta = a.delta;
     p.segment = a.segment;
     p.depth = a.depth;
@@ -315,14 +316,7 @@ fn run_lll(a: LllArgs) -> Result<(), String> {
     }
     write_basis(a.output.as_ref(), &red.basis)?;
     if let Some(path) = &a.transform {
-        // The reduction ran on the reversed basis P B, so U P is the transformation of B.
-        let mut u = red.transform.clone();
-        if reverse {
-            for i in 0..n {
-                u.row_mut(i).reverse();
-            }
-        }
-        write_basis(Some(path), &u)?;
+        write_basis(Some(path), &red.transform)?;
     }
     if a.profile {
         let profile = latred::stats::profile(&red.basis).map_err(|e| e.to_string())?;
@@ -340,7 +334,8 @@ fn run_lll(a: LllArgs) -> Result<(), String> {
                 "iterations": red.iterations,
                 "threads": red.threads,
                 "linalg_threads": a.linalg_threads,
-                "reversed": reverse,
+                "reversed": red.reversed,
+                "segment": red.segment,
                 "t_qr": s(t.qr),
                 "t_lll": s(t.local + t.local_update),
                 "t_local": s(t.local),

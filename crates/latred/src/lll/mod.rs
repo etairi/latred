@@ -8,10 +8,27 @@
 //! 2. splits the basis into segments of $`\ell`$ consecutive vectors, starting at $`\ell/2`$ in odd
 //!    iterations and at 0 in even ones, and LLL-reduces (or deep-LLL-reduces) the segments in
 //!    parallel on their blocks of the R-factor \[DPS25, Algs. 3 and 4\],
-//! 3. applies the segments' integer transformations to the basis,
-//! 4. computes the R-factor again and reduces it globally with Seysen's reduction
-//!    \[Sey93, KEF21\] or with size reduction \[DPS25, App. A\],
+//! 3. applies the segments' integer transformations to the basis and to the R-factor,
+//! 4. reduces the R-factor globally with Seysen's reduction \[Sey93, KEF21\] or with size
+//!    reduction \[DPS25, App. A\], and applies the transformation to the basis,
 //! 5. and stops when Lovász' condition holds at every index.
+//!
+//! Step 3 differs from \[DPS25\] and BLASter, which compute the R-factor again with a second QR
+//! decomposition. After the local step, the basis vectors can be long compared with their
+//! Gram–Schmidt norms, and a QR decomposition in double precision then loses most of the accuracy
+//! of the small ones: on q-ary bases of dimension 512 to 1024 with a 30-bit modulus, some came out
+//! wrong by more than their own size. The R-factor $`\mathbf{R}\mathbf{V}^T`$ of the transformed
+//! basis, block upper triangular with one block per segment, is instead brought back to triangular
+//! form by a QR decomposition of each diagonal block, which is cheaper and keeps the accuracy of the
+//! R-factor it starts from.
+//!
+//! A q-ary basis with its q-vectors last, as fplll's `latticegen` writes it, is reversed before
+//! the reduction, as BLASter reverses it ([`InputOrder`]). Leading vectors that are multiples of
+//! distinct coordinate vectors, such as the q-vectors of a reversed q-ary basis, stay out of the
+//! QR decompositions and the global step for as long as the local steps leave them unchanged:
+//! their Gram–Schmidt vectors are coordinate vectors, so the other vectors are reduced against
+//! them coordinate by coordinate. The transformation of a square q-ary basis is computed once,
+//! from the reduced basis, instead of in every iteration.
 //!
 //! Seysen's reduction leaves the basis $`\delta`$-weakly LLL-reduced, that is, Lovász' condition
 //! holds, but not necessarily size-reduced. By default, a final size reduction then makes it
@@ -59,6 +76,8 @@ mod bench;
 pub(crate) mod dense;
 mod global;
 mod local;
+mod propagate;
+mod qary;
 mod qr;
 
 use std::time::{Duration, Instant};
@@ -70,9 +89,26 @@ use crate::intmul::Shape;
 use crate::rng::Rng;
 use crate::stats::{log_potential, profile_from_diagonal};
 use crate::verify::modp::{random_prime, rank_mod};
+use crate::verify::{QaryStructure, detect_qary};
 use crate::{Error, IntMatrix, Result, intmul};
 pub use local::DeepTest;
 use local::{KernelError, Segment};
+
+/// The segment size of \[DPS25\], and the one that [`Params::segment`] 0 falls back to.
+const SMALL_SEGMENT: usize = 64;
+
+/// The segment size that [`Params::segment`] 0 chooses for `n` vectors: 64 below 512, 96 below
+/// 2048 and 128 from there on. On q-ary bases of dimension 512 to 2048 with a 30-bit modulus,
+/// larger segments needed about half as many iterations, were 1.2 to 2.3 times faster for LLL and
+/// about 1.5 times for deep-LLL, and reduced every basis tried; below 512 vectors they were
+/// slower.
+fn auto_segment(n: usize) -> usize {
+    match n {
+        0..512 => SMALL_SEGMENT,
+        512..2048 => 96,
+        _ => 128,
+    }
+}
 
 /// The size-reduction bound that the final check accepts, $`\eta = 0.51`$ as in fplll.
 const ETA: f64 = 0.51;
@@ -95,14 +131,33 @@ pub enum GlobalStep {
     SizeReduction,
 }
 
+/// The order in which [`reduce`] takes the basis vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum InputOrder {
+    /// Reverse a q-ary basis whose vectors $`q\,\mathbf{e}_j`$ come after all the others, the
+    /// layout of fplll's `latticegen` and of [`generate::qary`](crate::generate::qary), as
+    /// BLASter does ([`detect_qary`] tells the structure). In the given order, the Gram–Schmidt
+    /// norms of such a basis rise from 1 to $`q`$, and the reduction needs more precision: at
+    /// dimension 1024 with a 30-bit modulus, every basis tried failed in that order. Other bases
+    /// keep their order.
+    #[default]
+    Auto,
+    /// Keep the given order.
+    AsGiven,
+}
+
 /// The parameters of [`reduce`].
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Params {
     /// The factor $`\delta \in (1/4, 1)`$ of Lovász' condition. Default 0.99.
     pub delta: f64,
-    /// The segment size $`\ell \ge 2`$. Default 64, as in \[DPS25\]. Larger segments need fewer
-    /// iterations and more precision.
+    /// The segment size $`\ell \ge 2`$, or 0 (the default) to choose it from the number $`n`$
+    /// of vectors: 64, as in \[DPS25\], for $`n < 512`$, 96 for $`n < 2048`$ and 128 from there
+    /// on. Larger segments need fewer iterations and more precision: with the choice left to
+    /// [`reduce`], a reduction with the larger segments that fails for lack of precision is
+    /// repeated with 64.
     pub segment: usize,
     /// The depth of deep insertions in the segments, or 0 for LLL. \[DPS25\] uses 4.
     pub depth: usize,
@@ -127,13 +182,15 @@ pub struct Params {
     pub transform: bool,
     /// The largest number of iterations before [`reduce`] fails. Default 100,000.
     pub max_iterations: usize,
+    /// The order of the input vectors. Default [`InputOrder::Auto`].
+    pub order: InputOrder,
 }
 
 impl Default for Params {
     fn default() -> Self {
         Params {
             delta: 0.99,
-            segment: 64,
+            segment: 0,
             depth: 0,
             threads: 0,
             linalg_threads: 1,
@@ -142,6 +199,7 @@ impl Default for Params {
             size_reduce_output: true,
             transform: true,
             max_iterations: 100_000,
+            order: InputOrder::Auto,
         }
     }
 }
@@ -191,6 +249,11 @@ pub struct Reduction {
     pub iterations: usize,
     /// The number of threads that the reduction ran on.
     pub threads: usize,
+    /// Whether the reduction reversed the input, see [`InputOrder::Auto`]. The transformation
+    /// refers to the input as given either way.
+    pub reversed: bool,
+    /// The segment size that the reduction used, see [`Params::segment`].
+    pub segment: usize,
     /// Where the time went.
     pub timings: Timings,
 }
@@ -204,7 +267,9 @@ pub fn reduce(b: &IntMatrix, params: &Params) -> Result<Reduction> {
     reduce_with(b, params, |_| {})
 }
 
-/// [`reduce`], calling `on_iteration` after every iteration.
+/// [`reduce`], calling `on_iteration` after every iteration. When the reduction is repeated with
+/// smaller segments (see [`Params::segment`]), the iterations of the first attempt are reported
+/// too, and the numbering starts again at 1.
 pub fn reduce_with<F>(b: &IntMatrix, params: &Params, mut on_iteration: F) -> Result<Reduction>
 where
     F: FnMut(&Iteration<'_>) + Send,
@@ -214,14 +279,75 @@ where
         return Err(Error::NotFullRank);
     }
     if params.threads == 0 {
-        Driver::new(b, params).run(&mut on_iteration)
+        reduce_ordered(b, params, &mut on_iteration)
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(params.threads)
             .build()
             .map_err(|e| Error::Io(format!("cannot start {} threads: {e}", params.threads)))?;
-        pool.install(|| Driver::new(b, params).run(&mut on_iteration))
+        pool.install(|| reduce_ordered(b, params, &mut on_iteration))
     }
+}
+
+/// Whether [`InputOrder::Auto`] reverses the basis with the q-ary structure `s`: its q-vectors
+/// are its last rows.
+fn reverses(s: &QaryStructure) -> bool {
+    let (n, k) = (s.identity.len() + s.qcols.len(), s.qcols.len());
+    n > 1 && k < n && s.qcols.iter().all(|&(_, row)| row >= n - k)
+}
+
+/// [`reduce_with`] in the current thread pool: reverses the input if [`Params::order`] says so,
+/// and computes the transformation of a square q-ary basis once at the end.
+fn reduce_ordered(
+    b: &IntMatrix,
+    params: &Params,
+    on_iteration: &mut dyn FnMut(&Iteration<'_>),
+) -> Result<Reduction> {
+    let qary = detect_qary(b);
+    let reverse = params.order == InputOrder::Auto && qary.as_ref().is_some_and(reverses);
+    let reversed;
+    let input = if reverse {
+        let mut r = b.clone();
+        r.reverse_rows();
+        reversed = r;
+        &reversed
+    } else {
+        b
+    };
+    let qary = qary.filter(|_| params.transform);
+    let mut inner = params.clone();
+    inner.transform = params.transform && qary.is_none();
+    let n = b.nrows();
+    inner.segment = match params.segment {
+        0 => auto_segment(n),
+        l => l,
+    };
+    let start = Instant::now();
+    let mut red = match Driver::new(input, &inner).run(on_iteration) {
+        Err(Error::Precision(_)) if params.segment == 0 && inner.segment != SMALL_SEGMENT => {
+            // The larger segments ran out of precision: again with the segments of [DPS25]. The
+            // total time includes the first attempt.
+            inner.segment = SMALL_SEGMENT;
+            let mut red = Driver::new(input, &inner).run(on_iteration)?;
+            red.timings.total = start.elapsed();
+            red
+        }
+        res => res?,
+    };
+    red.reversed = reverse;
+    if let Some(s) = &qary {
+        let t = Instant::now();
+        red.transform = qary::transform(b, &red.basis, s)?;
+        red.timings.finish += t.elapsed();
+        red.timings.total += t.elapsed();
+    } else if reverse && params.transform {
+        // The reduction ran on the reversed basis P B, so U P is the transformation of B.
+        let n = b.nrows();
+        for i in 0..n {
+            red.transform.row_mut(i).reverse();
+        }
+    }
+    Ok(red)
 }
 
 fn check_params(p: &Params) -> Result<()> {
@@ -229,8 +355,8 @@ fn check_params(p: &Params) -> Result<()> {
     if !(p.delta > 0.25 && p.delta < 1.0) {
         return bad(format!("delta = {} is not in (1/4, 1)", p.delta));
     }
-    if p.segment < 2 {
-        return bad(format!("segment size {} is below 2", p.segment));
+    if p.segment == 1 {
+        return bad("segment size 1 is below 2".into());
     }
     if p.max_iterations == 0 {
         return bad("at most 0 iterations".into());
@@ -253,12 +379,19 @@ struct Driver<'p> {
     r: Mat<f64>,
     /// The global transformation, column-major n × n, upper unitriangular.
     w: Vec<i64>,
-    ranges: global::Ranges,
+    /// The reduction ranges of the global step's order, and that order.
+    block_ranges: (usize, global::Ranges),
     qr: qr::Qr,
     segments: Vec<Segment>,
     par: Par,
     timings: Timings,
     start: Instant,
+    /// The first `head` vectors are $`c_i \mathbf{e}_i`$ in the coordinates of `basis` and have
+    /// not changed since the start, see [`detect_head`].
+    head: usize,
+    /// The permutation of the coordinates that made them so: coordinate `perm[c]` of the input
+    /// is coordinate `c` of `basis`. Empty when the head is empty.
+    perm: Vec<usize>,
 }
 
 /// Runs `f` and adds its time to `slot`.
@@ -298,14 +431,43 @@ impl<'p> Driver<'p> {
                 Vec::new()
             },
             r: Mat::zeros(n, n),
-            w: identity(n),
-            ranges: global::reduction_ranges(n),
+            // n more entries, so that the view of the block from (h, h) on, w[h n + h..], has room
+            // for its n - h columns of n entries each.
+            w: {
+                let mut w = identity(n);
+                w.resize(n * n + n, 0);
+                w
+            },
+            block_ranges: (n, global::reduction_ranges(n)),
             qr: qr::Qr::new(n, d, par),
             segments: Vec::new(),
             par,
             timings: Timings::default(),
             start: Instant::now(),
+            head: 0,
+            perm: Vec::new(),
         }
+        .with_head()
+    }
+
+    /// Finds the head (see [`detect_head`]) and permutes the coordinates of the basis so that its
+    /// vectors are multiples of the first coordinate vectors.
+    fn with_head(mut self) -> Self {
+        let (head, perm) = detect_head(&self.basis, self.n, self.d);
+        if head == 0 {
+            return self;
+        }
+        let d = self.d;
+        let mut row = vec![0i64; d];
+        for b in self.basis.chunks_mut(d) {
+            for (c, &from) in perm.iter().enumerate() {
+                row[c] = b[from];
+            }
+            b.copy_from_slice(&row);
+        }
+        self.head = head;
+        self.perm = perm;
+        self
     }
 
     fn run(mut self, on_iteration: &mut dyn FnMut(&Iteration<'_>)) -> Result<Reduction> {
@@ -323,6 +485,16 @@ impl<'p> Driver<'p> {
     }
 
     fn finish(mut self, iterations: usize) -> Reduction {
+        if !self.perm.is_empty() {
+            let d = self.d;
+            let mut row = vec![0i64; d];
+            for b in self.basis.chunks_mut(d) {
+                for (c, &to) in self.perm.iter().enumerate() {
+                    row[to] = b[c];
+                }
+                b.copy_from_slice(&row);
+            }
+        }
         self.timings.total = self.start.elapsed();
         Reduction {
             basis: IntMatrix::from_vec(self.n, self.d, self.basis).expect("n x d entries"),
@@ -333,6 +505,8 @@ impl<'p> Driver<'p> {
             },
             iterations,
             threads: rayon::current_num_threads(),
+            reversed: false,
+            segment: self.p.segment,
             timings: self.timings,
         }
     }
@@ -343,9 +517,10 @@ impl<'p> Driver<'p> {
             basis,
             r,
             timings,
+            head,
             ..
         } = self;
-        timed(&mut timings.qr, || qr.r_factor(basis, r))
+        timed(&mut timings.qr, || qr.r_factor_skip(basis, *head, r))
     }
 
     /// Rejects bases with a Gram–Schmidt norm within rounding errors of zero, with the criterion
@@ -393,7 +568,7 @@ impl<'p> Driver<'p> {
             }
             offset = if offset == 0 { ell / 2 } else { 0 };
             if self.local_step(offset, ell)? {
-                self.qr_step()?;
+                self.update_r_after_local(offset, ell)?;
             }
             self.global_step()?;
             fresh_r = false;
@@ -444,8 +619,6 @@ impl<'p> Driver<'p> {
         let Driver {
             r,
             segments,
-            basis,
-            transform,
             timings,
             p,
             ..
@@ -473,9 +646,22 @@ impl<'p> Driver<'p> {
                     res.map_err(|e| kernel_error(e, a, a + w))
                 })
         })?;
-        if !segments.iter().any(|s| s.changed) {
+        if !self.segments[..count].iter().any(|s| s.changed) {
             return Ok(false);
         }
+        // A changed segment that reaches into the head ends it at its start.
+        if let Some(s) = self.segments[..count].iter().position(|s| s.changed) {
+            self.head = self.head.min(offset + s * ell);
+        }
+        let Driver {
+            segments,
+            basis,
+            transform,
+            timings,
+            p,
+            ..
+        } = self;
+        let segments = &mut segments[..count];
         // Replaces the rows of each changed segment by its transformation times them.
         let apply = |rows: &mut [i64], seg: &Segment, cols: usize| -> Result<()> {
             if !seg.changed {
@@ -504,40 +690,115 @@ impl<'p> Driver<'p> {
     }
 
     /// Seysen's reduction or size reduction of the R-factor, applied to the basis.
+    ///
+    /// The head (see [`detect_head`]) needs no reduction of its own, its vectors being
+    /// orthogonal: the global step reduces the trailing block of the R-factor, the vectors after
+    /// the head among themselves, and then reduces them against the head, coordinate by
+    /// coordinate (see [`reduce_head`](Self::reduce_head)). Neither changes the Gram–Schmidt
+    /// vectors after the head, since those are orthogonal to the head's.
     fn global_step(&mut self) -> Result<()> {
+        let (n, h) = (self.n, self.head);
+        if self.block_ranges.0 != n - h {
+            self.block_ranges = (n - h, global::reduction_ranges(n - h));
+        }
         let Driver {
             r,
             w,
-            ranges,
+            block_ranges,
             par,
             timings,
             p,
             ..
         } = self;
+        let block = r.as_mut().submatrix_mut(h, h, n - h, n - h);
+        // Entry (i, j) of the block's transformation is entry (h + i, h + j) of W.
+        let wb = &mut w[h * n + h..];
         timed(&mut timings.global, || match p.global_step {
-            GlobalStep::Seysen => global::seysen(r, w, ranges, *par),
-            GlobalStep::SizeReduction => global::size_reduce(r, w, ranges, *par),
+            GlobalStep::Seysen => global::seysen(block, wb, n, &block_ranges.1, *par),
+            GlobalStep::SizeReduction => global::size_reduce(block, wb, n, &block_ranges.1, *par),
         })?;
         let t = Instant::now();
-        let res = self.apply_w();
+        let res = self.apply_w(h, n).and_then(|()| self.reduce_head());
         self.timings.global_update += t.elapsed();
         res
     }
 
-    /// Replaces the basis and $`\mathbf{U}`$ by $`\mathbf{W}^T`$ times them, unless
-    /// $`\mathbf{W}`$ is the identity.
-    fn apply_w(&mut self) -> Result<()> {
+    /// Reduces the vectors after the head against it: their coordinate $`i`$ modulo $`c_i`$,
+    /// centered, for every head vector $`c_i \mathbf{e}_i`$, with the same row operations on
+    /// $`\mathbf{U}`$, whose rows of the head are those of the identity. Then rewrites the rows
+    /// of the head in the R-factor, which hold the coordinates of the later vectors.
+    fn reduce_head(&mut self) -> Result<()> {
+        let (n, d, h) = (self.n, self.d, self.head);
+        if h == 0 {
+            return Ok(());
+        }
+        let c: Vec<i64> = (0..h).map(|i| self.basis[i * d + i]).collect();
+        // The quotient k with x - k c in [-|c|/2, |c|/2).
+        let quot = |x: i64, ci: i64| -> i64 {
+            let a = ci.unsigned_abs() as i128;
+            let k = (2 * x as i128 + a).div_euclid(2 * a) as i64;
+            if ci < 0 { -k } else { k }
+        };
+        let reduce = |row: &mut [i64], mut urow: Option<&mut [i64]>| -> Result<()> {
+            for i in 0..h {
+                let k = quot(row[i], c[i]);
+                if k == 0 {
+                    continue;
+                }
+                row[i] -= k * c[i];
+                if let Some(u) = urow.as_deref_mut() {
+                    u[i] = u[i].checked_sub(k).ok_or_else(|| {
+                        Error::Overflow(
+                            "an entry of the transformation does not fit in 64 bits".into(),
+                        )
+                    })?;
+                }
+            }
+            Ok(())
+        };
+        let rest = &mut self.basis[h * d..];
+        if self.p.transform {
+            rest.par_chunks_mut(d)
+                .zip(self.transform[h * n..].par_chunks_mut(n))
+                .try_for_each(|(row, urow)| reduce(row, Some(urow)))?;
+        } else {
+            rest.par_chunks_mut(d)
+                .try_for_each(|row| reduce(row, None))?;
+        }
+        for j in h..n {
+            for (i, &ci) in c.iter().enumerate() {
+                let x = self.basis[j * d + i] as f64;
+                self.r[(i, j)] = if ci < 0 { -x } else { x };
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces vectors `lo..m` of the basis and rows `lo..m` of $`\mathbf{U}`$ by
+    /// $`\mathbf{W}^T`$ times them, for the block of $`\mathbf{W}`$ with rows and columns
+    /// `lo..m`, unless it is the identity. Entries of $`\mathbf{W}`$ outside the block are not
+    /// read.
+    fn apply_w(&mut self, lo: usize, m: usize) -> Result<()> {
         let (n, d) = (self.n, self.d);
         // Row c of the row-convention transformation W^T is column c of W, contiguous in `w`,
-        // and it changes vector c only if it has a nonzero entry before the diagonal.
+        // and it changes vector c only if it has a nonzero entry in the block before the
+        // diagonal.
         let w = &self.w;
-        let changed: Vec<usize> = (1..n)
-            .filter(|&c| w[c * n..c * n + c].iter().any(|&x| x != 0))
+        let changed: Vec<usize> = (lo + 1..m)
+            .filter(|&c| w[c * n + lo..c * n + c].iter().any(|&x| x != 0))
             .collect();
         if changed.is_empty() {
             return Ok(());
         }
-        apply_rows(w, &changed, &mut self.basis, &mut self.scratch_basis, n, d)?;
+        apply_rows(
+            w,
+            &changed,
+            &mut self.basis,
+            &mut self.scratch_basis,
+            n,
+            lo..m,
+            d,
+        )?;
         if self.p.transform {
             apply_rows(
                 w,
@@ -545,65 +806,200 @@ impl<'p> Driver<'p> {
                 &mut self.transform,
                 &mut self.scratch_transform,
                 n,
+                lo..m,
                 n,
             )?;
         }
         Ok(())
     }
 
+    /// The R-factor after a local step that changed the basis: propagated through the segments'
+    /// transformations (see [`propagate`]), or a new QR decomposition.
+    fn update_r_after_local(&mut self, offset: usize, ell: usize) -> Result<()> {
+        let count = (self.n - offset).div_ceil(ell);
+        let t = Instant::now();
+        let ok = propagate::propagate(self.r.as_mut(), &self.segments[..count], offset, ell);
+        self.timings.qr += t.elapsed();
+        if ok { Ok(()) } else { self.qr_step() }
+    }
+
     /// Size-reduces the basis, which Seysen's reduction left weakly reduced, and returns whether
-    /// it is then $`\delta`$-LLL-reduced.
+    /// it is then $`\delta`$-LLL-reduced. If not, the basis stays as it was.
     ///
     /// The conditions are checked on the size-reduced R-factor as the size reduction computes it
-    /// from a fresh, accurate R-factor, not on a new QR decomposition: size reduction makes the
-    /// R-factor much worse conditioned than Seysen's reduction does \[DPS25, Sec. 2.2\], so a QR
+    /// from a fresh, accurate one, not on a new QR decomposition: size reduction makes the
+    /// R-factor much worse conditioned than Seysen's reduction does \[DPS25, Sec. 2.2\], and a QR
     /// decomposition of the size-reduced basis in double precision can be too inaccurate to
-    /// confirm Lovász' condition where it holds by a small margin. If the check fails, the basis
-    /// stays as it was.
+    /// confirm the conditions (on one basis of dimension 512 its $`|\mu_{ij}|`$ were off by up to
+    /// 1.7). The size reduction runs column by column ([`global::size_reduce_columns`]), so that
+    /// its R-factor stays consistent with its transformation; the recursive one let them drift
+    /// apart by 0.045 in some $`\mu_{ij}`$ on a basis of dimension 2048. The bound on the
+    /// $`|\mu_{ij}|`$ must hold with that size reduction's rounding error added.
     fn final_step(&mut self) -> Result<bool> {
         let t = Instant::now();
         let res = (|| {
-            self.qr.r_factor(&self.basis, &mut self.r)?;
-            global::size_reduce(&mut self.r, &mut self.w, &self.ranges, self.par)?;
-            let ok = global::max_mu(self.r.as_ref()) <= ETA
-                && global::is_weakly_reduced(self.r.as_ref(), self.p.delta);
-            if ok {
-                self.apply_w()?;
+            let (n, h) = (self.n, self.head);
+            self.qr.r_factor_skip(&self.basis, h, &mut self.r)?;
+            // The trailing block, then the head as in the global step: the coordinates of the
+            // vectors after the head, reduced modulo its entries, give |mu_ji| <= 1/2 against it.
+            let err = global::size_reduce_columns(
+                self.r.as_mut().submatrix_mut(h, h, n - h, n - h),
+                &mut self.w[h * n + h..],
+                n,
+            )?;
+            if !(global::max_mu(self.r.as_ref().submatrix(h, h, n - h, n - h)) + err <= ETA
+                && global::is_weakly_reduced(self.r.as_ref(), self.p.delta))
+            {
+                return Ok(false);
             }
-            Ok(ok)
+            self.apply_w(h, n)?;
+            self.reduce_head()?;
+            Ok(true)
         })();
         self.timings.finish += t.elapsed();
         res
     }
 }
 
-/// Replaces the rows of `m` (n × cols) by those of $`\mathbf{W}^T`$ `m`, for the lower
-/// unitriangular $`\mathbf{W}^T`$ stored row by row in `w`, whose rows other than `changed` are
-/// those of the identity. Few changed rows are multiplied on their own, many with the whole
-/// triangular product.
+/// Replaces rows `rows` of `m` (n × cols) by those of $`\mathbf{W}^T`$ `m`, for the block of
+/// the lower unitriangular $`\mathbf{W}^T`$ with rows and columns in `rows`. Row c of
+/// $`\mathbf{W}^T`$ is column c of $`\mathbf{W}`$, `n` entries apart in `w`, and the rows of the
+/// block other than `changed` are those of the identity.
+///
+/// The rows are split at `hi`, one past the last column with a nonzero entry before the diagonal
+/// in any changed row: rows before `hi` take the triangular product, the changed rows from `hi` on
+/// a general product with the columns before `hi` only, plus themselves, and the two products run
+/// at the same time. After a global step, the vectors that the local steps have not reached yet
+/// are reduced against the others but not among themselves, so their rows of $`\mathbf{W}^T`$ end
+/// early. The split is made only when it saves at least a quarter of the triangular product. Few
+/// changed rows before `hi` are multiplied on their own, many with the whole triangular product.
 fn apply_rows(
     w: &[i64],
     changed: &[usize],
     m: &mut Vec<i64>,
     scratch: &mut Vec<i64>,
     n: usize,
+    rows: std::ops::Range<usize>,
     cols: usize,
 ) -> Result<()> {
-    if 2 * changed.len() >= n {
-        intmul::mul_shaped(w, m, n, n, cols, scratch, Shape::Lower)?;
-        std::mem::swap(m, scratch);
-        return Ok(());
+    let (lo, end) = (rows.start, rows.end);
+    let last = |c: usize| {
+        w[c * n + lo..c * n + c]
+            .iter()
+            .rposition(|&x| x != 0)
+            .map_or(lo, |p| lo + p + 1)
+    };
+    let mut hi = changed.iter().map(|&c| last(c)).max().unwrap_or(lo);
+    // The split saves the multiply-adds of the rows from hi on with the columns hi..row; it is
+    // only worth a second product when that is a sizeable part of the triangular one.
+    let saved: usize = changed.iter().filter(|&&c| c >= hi).map(|&c| c - hi).sum();
+    let total = (end - lo) * (end - lo) / 2;
+    if 4 * saved < total {
+        hi = end;
     }
-    let rows: Vec<i64> = changed
-        .iter()
-        .flat_map(|&c| w[c * n..(c + 1) * n].iter().copied())
-        .collect();
-    let mut out = vec![0i64; changed.len() * cols];
-    intmul::mul(&rows, m, changed.len(), n, cols, &mut out)?;
-    for (q, &c) in changed.iter().enumerate() {
-        m[c * cols..(c + 1) * cols].copy_from_slice(&out[q * cols..(q + 1) * cols]);
+    let (head, tail): (Vec<usize>, Vec<usize>) = changed.iter().partition(|&&c| c < hi);
+    let k = hi - lo;
+    let whole = lo == 0 && hi == n && 2 * head.len() >= k;
+    // Both products read rows lo..hi before either result is written back.
+    let (rows_lo_hi, scratch_view): (&[i64], &mut [i64]) = (&m[lo * cols..hi * cols], scratch);
+    let head_product = || -> Result<Option<Vec<i64>>> {
+        if head.is_empty() {
+            return Ok(None);
+        }
+        if 2 * head.len() >= k {
+            if whole {
+                intmul::mul_shaped(
+                    &w[..n * n],
+                    rows_lo_hi,
+                    n,
+                    n,
+                    cols,
+                    scratch_view,
+                    Shape::Lower,
+                )?;
+                return Ok(None);
+            }
+            let block: Vec<i64> = (lo..hi)
+                .flat_map(|c| w[c * n + lo..c * n + hi].iter().copied())
+                .collect();
+            let out = &mut scratch_view[..k * cols];
+            intmul::mul_shaped(&block, rows_lo_hi, k, k, cols, out, Shape::Lower)?;
+            return Ok(None);
+        }
+        let wrows: Vec<i64> = head
+            .iter()
+            .flat_map(|&c| w[c * n + lo..c * n + hi].iter().copied())
+            .collect();
+        let mut out = vec![0i64; head.len() * cols];
+        intmul::mul(&wrows, rows_lo_hi, head.len(), k, cols, &mut out)?;
+        Ok(Some(out))
+    };
+    let tail_product = || -> Result<Vec<i64>> {
+        if tail.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wrows: Vec<i64> = tail
+            .iter()
+            .flat_map(|&c| w[c * n + lo..c * n + hi].iter().copied())
+            .collect();
+        let mut out = vec![0i64; tail.len() * cols];
+        intmul::mul(&wrows, rows_lo_hi, tail.len(), k, cols, &mut out)?;
+        Ok(out)
+    };
+    let (head_out, tail_out) = rayon::join(head_product, tail_product);
+    let (head_out, tail_out) = (head_out?, tail_out?);
+    // Rows lo..hi: from the triangular product in `scratch`, or row by row.
+    match head_out {
+        Some(out) => {
+            for (q, &c) in head.iter().enumerate() {
+                m[c * cols..(c + 1) * cols].copy_from_slice(&out[q * cols..(q + 1) * cols]);
+            }
+        }
+        None if whole => std::mem::swap(m, scratch),
+        None if !head.is_empty() => {
+            m[lo * cols..hi * cols].copy_from_slice(&scratch[..k * cols]);
+        }
+        None => {}
+    }
+    // The rows from hi on add their product to themselves.
+    for (q, &c) in tail.iter().enumerate() {
+        for (x, &y) in m[c * cols..(c + 1) * cols]
+            .iter_mut()
+            .zip(&tail_out[q * cols..(q + 1) * cols])
+        {
+            *x = x
+                .checked_add(y)
+                .ok_or_else(|| intmul::overflow("an entry of an integer matrix product"))?;
+        }
     }
     Ok(())
+}
+
+/// The head of a basis (row-major n × d): the longest run of first rows that each have a single
+/// nonzero entry, in distinct columns, and the permutation of the coordinates that puts those
+/// columns first, in order, followed by the others. Their Gram–Schmidt vectors are coordinate
+/// vectors, which the reduction exploits (see [`Driver::global_step`]). A q-ary basis with its
+/// q-vectors first has its q-vectors as head. Returns `(0, [])` when the head would have fewer
+/// than two vectors.
+fn detect_head(basis: &[i64], n: usize, d: usize) -> (usize, Vec<usize>) {
+    let mut used = vec![false; d];
+    let mut cols = Vec::new();
+    for row in basis.chunks(d).take(n) {
+        let mut nz = row.iter().enumerate().filter(|&(_, &x)| x != 0);
+        match (nz.next(), nz.next()) {
+            (Some((j, _)), None) if !used[j] => {
+                used[j] = true;
+                cols.push(j);
+            }
+            _ => break,
+        }
+    }
+    if cols.len() < 2 || cols.len() >= n {
+        return (0, Vec::new());
+    }
+    let head = cols.len();
+    cols.extend((0..d).filter(|&j| !used[j]));
+    (head, cols)
 }
 
 fn kernel_error(e: KernelError, a: usize, b: usize) -> Error {

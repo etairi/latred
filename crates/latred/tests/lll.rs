@@ -1,7 +1,7 @@
 //! Tests of the LLL reduction, every output checked by the independent verifier.
 
 use latred::generate::{qary, scramble};
-use latred::lll::{DeepTest, GlobalStep, Params, Reduction, reduce, reduce_with};
+use latred::lll::{DeepTest, GlobalStep, InputOrder, Params, Reduction, reduce, reduce_with};
 use latred::stats::{profile, slope};
 use latred::verify::{VerifyOptions, verify};
 use latred::{Error, IntMatrix, reference};
@@ -51,11 +51,14 @@ fn reduce_checked(b: &IntMatrix, p: &Params) -> Reduction {
 
 #[test]
 fn reduces_qary_lattices_in_both_orders() {
+    let mut given = params();
+    given.order = InputOrder::AsGiven;
     for n in [2, 3, 5, 17, 40, 64, 65, 100] {
         let q = s1_prime(n);
         for seed in 0..2 {
             reduce_checked(&qary_reversed(n, q, seed), &params());
             reduce_checked(&qary(n, n / 2, q, seed).unwrap(), &params());
+            reduce_checked(&qary(n, n / 2, q, seed).unwrap(), &given);
         }
     }
 }
@@ -210,6 +213,88 @@ fn the_transformation_on_request() {
         let v = verify(&b, &without.basis, None, &VerifyOptions::default()).unwrap();
         assert!(v.lattice.is_verified() && v.lll.lll_reduced());
     }
+}
+
+#[test]
+fn qary_bases_with_their_q_vectors_last_are_reversed() {
+    let mut given = params();
+    given.order = InputOrder::AsGiven;
+    for (n, depth) in [(40, 0), (64, 4), (100, 0)] {
+        let b = qary(n, n / 2, s1_prime(n), 3).unwrap();
+        let mut p = params();
+        p.depth = depth;
+        given.depth = depth;
+        // The default reverses the latticegen layout, and U refers to the input as given.
+        let auto = reduce_checked(&b, &p);
+        assert!(auto.reversed, "n = {n}");
+        let mut rev = b.clone();
+        rev.reverse_rows();
+        let mut p_rev = p.clone();
+        p_rev.order = InputOrder::AsGiven;
+        let on_rev = reduce_checked(&rev, &p_rev);
+        assert_eq!(
+            auto.basis, on_rev.basis,
+            "n = {n}: same reduction as of the reversed basis"
+        );
+        // The given order, and a reversed q-ary basis, are kept.
+        let kept = reduce_checked(&b, &given);
+        assert!(!kept.reversed);
+        assert!(!reduce_checked(&rev, &p).reversed);
+    }
+    // Other bases keep their order, even when their last row is a unit vector.
+    let id = IntMatrix::identity(4);
+    let red = reduce(&id, &params()).unwrap();
+    assert!(!red.reversed);
+    assert_eq!(red.basis, id);
+}
+
+/// Bases whose first vectors are multiples of distinct coordinate vectors, in scattered
+/// coordinates and with signs and sizes that differ, followed by dense vectors: not q-ary, so the
+/// transformation is tracked through the iterations.
+#[test]
+fn leading_multiples_of_coordinate_vectors() {
+    let mut rng = latred::rng::Rng::new(41);
+    for (n, h, entry) in [(12, 5, 7i64), (40, 15, 97), (70, 40, 1009), (90, 30, -5)] {
+        let mut rows = vec![vec![0i64; n]; n];
+        // Head vector i is c_i e_{(11 i + 3) mod n}, with 11 coprime to n so the columns differ.
+        let cols: Vec<usize> = (0..n).map(|i| (11 * i + 3) % n).collect();
+        assert!((0..h).all(|i| cols[..i].iter().all(|&c| c != cols[i])));
+        for i in 0..h {
+            let sign = if i % 3 == 1 { -1 } else { 1 };
+            rows[i][cols[i]] = sign * (entry.abs() + (i as i64 % 4));
+        }
+        for row in rows.iter_mut().skip(h) {
+            for x in row.iter_mut() {
+                *x = rng.range_i64(-50, 50);
+            }
+        }
+        let b = IntMatrix::from_rows(&rows).unwrap();
+        assert!(latred::verify::detect_qary(&b).is_none());
+        for depth in [0, 4] {
+            let mut p = params();
+            p.depth = depth;
+            reduce_checked(&b, &p);
+        }
+    }
+}
+
+/// With the segment size left to `reduce`, a basis on which the larger segments run out of
+/// precision is reduced again with 64: a q-ary basis of dimension 512 with a 30-bit modulus, kept
+/// in latticegen's order, where segments of 96 failed on the laptop and the server.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "dimension 512: runs with --release")]
+fn automatic_segments_fall_back_to_64() {
+    let b = qary(512, 256, 968_665_207, 0).unwrap();
+    let mut p = params();
+    p.order = InputOrder::AsGiven;
+    p.transform = false;
+    p.segment = 96;
+    let large_fails = matches!(reduce(&b, &p), Err(Error::Precision(_)));
+    p.segment = 0;
+    let red = reduce(&b, &p).unwrap();
+    assert_eq!(red.segment, if large_fails { 64 } else { 96 });
+    let v = verify(&b, &red.basis, None, &VerifyOptions::default()).unwrap();
+    assert!(v.lattice.is_verified() && v.lll.lll_reduced());
 }
 
 #[test]
