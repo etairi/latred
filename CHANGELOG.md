@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 (2026-11-29)
 
 - Faster local reductions. The segment kernels keep the transformation in double precision while
   its entries allow exact updates, update it once per size-reduced column, skip most divisions,
