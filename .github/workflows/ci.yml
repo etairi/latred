@@ -52,3 +52,16 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m unittest discover -s tools/bench -p 'test_*.py' -v
+  crosscheck:
+    # latred's outputs checked with other libraries (tools/crosscheck): FLINT's certificate of
+    # the LLL conditions and an exact proof of the lattice, and fplll's proved LLL as a fixpoint.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libflint-dev fplll-tools pkg-config
+      - run: cargo build --locked --release -p latred-cli
+      - run: tools/crosscheck/build.sh
+      - run: python3 -m unittest discover -s tools/crosscheck -p 'test_*.py' -v
+      - run: python3 tools/crosscheck/crosscheck.py families --dims 20,40,80,120 --seeds 0-2 --jobs 2

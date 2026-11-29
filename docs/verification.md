@@ -108,6 +108,53 @@ Otherwise the exit status is 1, also when the lattice check is unknown. It is 2 
 or an input that cannot be processed, such as a malformed file, bases of different shapes or
 linearly dependent rows.
 
+## Checking with other libraries
+
+`latred verify` shares no code with the reductions, but it is part of latred. The tools in
+`tools/crosscheck` check latred's results with other libraries.
+
+A lattice has many δ-LLL-reduced bases, and which one a reduction returns depends on the order of
+its swaps and size reductions. latred, fplll, BLASter and flatter use different orders: on the
+instance sets S1 and S2 of [benchmarking.md](benchmarking.md), none of the 170 bases that latred
+returned equals the one that fplll, BLASter or flatter returned. The checks therefore compare what
+does not depend on the order.
+
+- **xcheck** (`tools/crosscheck/xcheck.c`) uses FLINT [FLINT] only. It certifies the LLL
+  conditions with `fmpz_lll_is_reduced_d` and `fmpz_lll_is_reduced_mpfr`, which follow Villard's
+  certification of the QR factor [Vil07]: they bound the rounding errors of a floating-point QR
+  decomposition with directed rounding, and accept a basis only when the conditions hold despite
+  them. With `--exact`, a basis that they cannot certify is decided exactly. xcheck also proves
+  that the output generates the input's lattice. For a q-ary input, every output row satisfies the
+  congruences that define the lattice and $`|\det \mathbf{B}'| = q^k`$ exactly, and for a prime
+  $`q`$ the reduced row echelon forms of both bases modulo $`q`$ are equal. For any other input,
+  the Hermite normal forms of both bases are equal. With `--transform`, it checks that
+  $`\mathbf{U}\mathbf{B} = \mathbf{B}'`$ and $`\det \mathbf{U} = \pm 1`$ exactly.
+- **fplll's proved LLL as a fixpoint.** `fplll -a lll -m proved` runs the L² algorithm [NS09] at
+  the precision for which its theorem guarantees the result, and changes a basis only where it
+  finds $`|\mu_{ij}| > \eta`$ or Lovász' condition violated. A $`\delta`$-LLL-reduced output comes
+  back unchanged, as integers.
+- **One exact algorithm in two libraries.** `latred::reference`, the integral LLL of [Coh93] with
+  $`\delta = 99/100`$ that the tests compare the fast reductions with, and NTL's exact LLL [NTL]
+  implement the same algorithm. Their bases must be equal, up to exact ties
+  $`\mu_{ij} = \pm 1/2`$ that they resolve differently and vectors that one of them negates.
+
+```sh
+cargo build --release -p latred-cli
+tools/crosscheck/build.sh                     # xcheck, with FLINT 3
+python3 tools/crosscheck/crosscheck.py families --dims 20,40,80 --seeds 0-1
+python3 tools/crosscheck/crosscheck.py outputs --set S2 --dir latred-t8 --dims 512
+python3 tools/crosscheck/crosscheck.py reference   # NTL, with SageMath
+```
+
+`families` reduces bases of seven families of fplll's `latticegen`: uniform, knapsack-like,
+simultaneous Diophantine approximation, NTRU-like with either layout, q-ary with a prime modulus,
+and lower triangular. It checks every output with xcheck and with fplll. `outputs` checks the
+outputs of `tools/bench/run.py`, and `--lattice-only` restricts it to the lattice for tools that
+do not return δ-LLL-reduced bases, such as flatter and BLASter. `reference` compares the two exact
+LLLs on 90 bases of five families with 10 to 60 vectors. With its defaults, they returned the same
+basis for 80, differed only at exact ties for 9 and by the sign of one vector for 1, and xcheck
+certified all 180 of their bases. The CI runs `families` with 20 to 120 vectors on every push.
+
 ## Limitations
 
 - **The randomized checks have a fixed default seed.** For a given `--seed`, the Freivalds and
@@ -126,8 +173,21 @@ linearly dependent rows.
 
 ## References
 
+[Coh93] H. Cohen. A Course in Computational Algebraic Number Theory. Graduate Texts in Mathematics
+138, Springer, 1993.
+
+[FLINT] The FLINT team. FLINT: Fast Library for Number Theory, version 3. https://flintlib.org
+
 [KEF21] P. Kirchner, T. Espitau, P.-A. Fouque. Towards Faster Polynomial-Time Lattice Reduction.
 CRYPTO 2021. https://doi.org/10.1007/978-3-030-84245-1_26
 
+[NS09] P. Q. Nguyen, D. Stehlé. An LLL Algorithm with Quadratic Complexity. SIAM Journal on
+Computing 39(3), 2009.
+
+[NTL] V. Shoup. NTL: A Library for doing Number Theory. https://libntl.org
+
 [Sey93] M. Seysen. Simultaneous Reduction of a Lattice Basis and its Reciprocal Basis.
 Combinatorica 13(3), 1993. https://doi.org/10.1007/BF01202355
+
+[Vil07] G. Villard. Certification of the QR Factor R and of Lattice Basis Reducedness. ISSAC 2007,
+pages 361–368.
