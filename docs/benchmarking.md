@@ -4,7 +4,7 @@ The scripts in `tools/` run lattice reduction tools on the instance sets of [DPS
 check every output with `latred verify`, and record time, memory and the quality of the output
 as CSV. The tools are latred, fplll [fplll], flatter [RH23] and BLASter [DPS25]. The scripts run on Linux
 and macOS, and everything they build or write goes into the `bench/` directory, which git
-ignores.
+ignores. [performance.md](performance.md) gives the results of these scripts for latred 0.2.0.
 
 ## Setup
 

@@ -120,7 +120,10 @@ modulo four primes, which a basis of independent rows passes only if one prime d
 maximal minors for all four.
 
 The output is reproducible: the same input, parameters and number of threads give the same
-basis.
+basis. In the runs of [performance.md](performance.md), 2, 4 and 8 threads also gave the same
+basis for every input. From dimension 512 on, one thread uses another routine for the QR
+decomposition, and its basis can differ, while still δ-LLL-reduced: it differed for 18 of the 20
+inputs of dimension 512 and 1024, and for none of the 10 of dimension 2048.
 
 ## Differences from BLASter
 
