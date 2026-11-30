@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.1 (2026-11-30)
+
+- **Fix.** The final check decided whether the basis is δ-LLL-reduced on an R-factor computed in
+  double precision without bounding the rounding errors of that decomposition. For bases whose
+  vectors are far longer than their Gram–Schmidt norms, it could let a basis pass that is not
+  δ-LLL-reduced. It now bounds those errors and computes the R-factor in double-double precision
+  when they may exceed 2⁻²⁰ of a diagonal entry. Results are unchanged where they stay below, as
+  on all the benchmark sets of [docs/performance.md](docs/performance.md). The wrong output
+  appeared in a development version that reduces q-ary bases with larger moduli. In 0.2.0 the
+  rank check at the start rejects such bases, and on 357 q-ary bases near its limits 0.2.0
+  returned no wrong output.
+
 ## 0.2.0 (2026-11-30)
 
 Reductions now return different bases than 0.1.x for many inputs: still δ-LLL-reduced bases of the
