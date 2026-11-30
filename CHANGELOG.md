@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-11-30)
 
 Reductions now return different bases than 0.1.x for many inputs: still δ-LLL-reduced bases of the
-same lattice, verified as before, but not the same ones.
+same lattice, verified as before, but not the same ones. Code written for 0.1.x compiles
+unchanged: the API only gains items, and the structures that gain fields are non-exhaustive.
+Setting `Params::order` to `InputOrder::AsGiven` and `Params::segment` to 64 keeps the input order
+and the segment size of 0.1.x, while the other changes below still apply.
 
 - `lll::reduce` reverses q-ary bases whose q-vectors come last, the layout of fplll's
   `latticegen` and of `generate::qary`, as `latred lll` and BLASter do: in that order double
@@ -28,6 +31,16 @@ same lattice, verified as before, but not the same ones.
   This was seen during development, not in outputs of 0.1.x.
 - The global update skips the zero part of the transformation of the basis vectors that the local
   steps have not reached yet.
+- The example `reference_lll` reduces basis files with the exact reference LLL of
+  `latred::reference`.
+- **Cross-checks with other libraries.** `tools/crosscheck` certifies the LLL conditions of
+  latred's outputs with FLINT, proves exactly that they generate the input's lattice, runs fplll's
+  proved LLL on them, which must return them unchanged, and compares the reference LLL with NTL's
+  exact LLL, as described in [docs/verification.md](docs/verification.md#checking-with-other-libraries).
+  The CI runs it on every push.
+- **Documentation.** [docs/performance.md](docs/performance.md) gives the timings of latred,
+  BLASter, flatter and fplll on the q-ary instance sets of [DPS25] and on an extension of S2 to
+  n = 2048.
 
 ## 0.1.2 (2026-11-29)
 
