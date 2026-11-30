@@ -19,7 +19,8 @@ LLL returned it unchanged.
 - **Instances.** The sets S1 and S2 of [DPS25, Sec. 5.2 and 5.3]: q-ary bases of dimension n with
   n/2 q-vectors, 10 per dimension. S1 takes for q the smallest prime above 2<sup>n/8</sup>, and S2
   the moduli of [DPS25]. S2X extends S2 to n = 2048 with the modulus 968665207 that S2 uses at
-  n = 512 and 1024.
+  n = 512 and 1024. S2Y has 3 bases of dimension 2048 with the modulus 4563402761, a prime above
+  2<sup>32</sup>, for which flatter does reduce the bases.
 - **Tools.** latred 0.2.0 with its default parameters. BLASter at commit a3ce954 with the given
   number of threads and one BLAS thread (NumPy's OpenBLAS 0.3.34). flatter at commit d2b8026,
   with `-alpha 0.043` from n = 1024 on, as in [DPS25, Fig. 6]. fplll 5.5.0 with its defaults, on
@@ -53,6 +54,11 @@ fplll runs on one thread.
 | S2 | 512 | 2.12 s | 11.5 s (5.4×) | 168 s (79.4×) | 4.7 h (7896×) |
 | S2 | 1024 | 4.10 s | 62.1 s (15.1×) | 968 s (236×) | 30.4 h (26701×) |
 | S2X | 2048 | 8.67 s | 348 s (40.1×) | not comparable | not measured yet |
+| S2Y | 2048 | 13.4 s | 420 s (31.3×) | 3546 s (264×)[^s2y] | not measured |
+
+[^s2y]: Means over the 3 bases of S2Y, with flatter's `-alpha 0.0313`, just above 0.031281, to
+    which flatter raises smaller values. flatter returned size-reduced bases that do not satisfy
+    Lovász' condition: its time is to its own goal, not to a δ-LLL-reduced basis.
 
 ## LLL on one thread
 
@@ -126,7 +132,8 @@ BLASter with 4 threads at n = 240 in S1 (1.67 s against 0.564 s for latred with 
   across the whole basis and across its halves. The input bases of S2X meet that goal for every
   value of `-alpha` that flatter accepts, since it raises smaller values to 0.031281, and flatter
   returns them unchanged after about 80 s. By flatter's source code, at this dimension such bases
-  fail the goal only for moduli above about 2<sup>32</sup>.
+  fail the goal only for moduli above about 2<sup>32</sup>. With the modulus of S2Y, flatter
+  reduced them in 59 minutes on average.
 - **fplll at n = 2048** has not finished yet. It took 30.4 hours per basis at n = 1024.
 - **Quality.** latred and BLASter return bases with nearly the same profiles: at n = 1024 in S2,
   the mean slope of lg ‖**b**<sub>i</sub><sup>\*</sup>‖ is −0.04070 for latred and −0.04068 for

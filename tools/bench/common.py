@@ -45,6 +45,9 @@ SETS = {
     "S2": [(128, 631), (256, 829561), (512, 968665207), (1024, 968665207)],
     # S2 extended to n = 2048 with the same modulus (not in [DPS25]).
     "S2X": [(2048, 968665207)],
+    # n = 2048 with a 32.09-bit prime, large enough for flatter to reduce these bases (not in
+    # [DPS25]).
+    "S2Y": [(2048, 4563402761)],
 }
 SEEDS = list(range(10))
 

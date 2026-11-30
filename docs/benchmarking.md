@@ -29,6 +29,11 @@ last.
 | S1 [DPS25, Sec. 5.2] | 48, 64, …, 240 | the smallest prime above $`2^{n/8}`$ |
 | S2 [DPS25, Sec. 5.3] | 128, 256, 512, 1024 | 631, 829561, 968665207, 968665207 |
 | S2X, S2 extended | 2048 | 968665207 |
+| S2Y | 2048 | 4563402761, a prime above $`2^{32}`$ |
+
+flatter returns the bases of S2X unchanged, as described in
+[performance.md](performance.md#notes). S2Y has a modulus large enough for flatter to reduce its
+bases.
 
 ## Runs
 
@@ -43,7 +48,8 @@ The tools run with their defaults:
 
 - fplll: `fplll FILE`, which is LLL with $`\delta = 0.99`$ and $`\eta = 0.51`$, on one thread.
 - flatter: `flatter FILE OUT` with `OMP_NUM_THREADS` set to `--threads`, and `-alpha 0.043` from
-  $`n = 1024`$ on, as in [DPS25, Fig. 6] at $`n = 1024`$.
+  $`n = 1024`$ on, as in [DPS25, Fig. 6] at $`n = 1024`$. `--flatter-alpha A` passes `-alpha A`
+  at every dimension instead.
 - BLASter: `python src/app.py -i FILE -o OUT -j THREADS -v`, which uses Seysen's reduction and
   segments of 64 vectors. Its BLAS library has its own threads, which `--blas-threads` sets
   through `OPENBLAS_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS` and `MKL_NUM_THREADS`. It defaults to

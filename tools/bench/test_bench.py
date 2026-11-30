@@ -2,8 +2,8 @@
 
 import unittest
 
-from common import SETS, latticegen_command, next_prime, parse_range
-from run import parse_blaster_stderr, parse_latred_stderr
+from common import SETS, is_prime, latticegen_command, next_prime, parse_range
+from run import parse_blaster_stderr, parse_latred_stderr, tool_command
 
 # What BLASter prints with -v, from its README at commit a3ce954.
 BLASTER_STDERR = """E[∥b₁∥] ~ 393.44 < 631 (GH: λ₁ ~ 68.77)
@@ -25,6 +25,20 @@ class TestHarness(unittest.TestCase):
         self.assertEqual(dict(s1)[128], 65537)
         # [DPS25, Sec. 5.3].
         self.assertEqual(SETS["S2"], [(128, 631), (256, 829561), (512, 968665207), (1024, 968665207)])
+
+    def test_extended_sets(self):
+        self.assertEqual(SETS["S2X"], [(2048, 968665207)])
+        self.assertEqual(SETS["S2Y"], [(2048, 4563402761)])
+        self.assertTrue(is_prime(4563402761))
+        self.assertGreater(4563402761, 2 ** 32)
+
+    def test_flatter_alpha(self):
+        alpha = lambda cmd: cmd[cmd.index("-alpha") + 1] if "-alpha" in cmd else None
+        self.assertIsNone(alpha(tool_command("flatter", "in", "out", 512, 8)[0]))
+        self.assertEqual(alpha(tool_command("flatter", "in", "out", 1024, 8)[0]), "0.043")
+        cmd, _, note = tool_command("flatter", "in", "out", 2048, 8, flatter_alpha="0.0313")
+        self.assertEqual((alpha(cmd), note), ("0.0313", "alpha 0.0313"))
+        self.assertEqual(alpha(tool_command("flatter", "in", "out", 128, 8, flatter_alpha="0.05")[0]), "0.05")
 
     def test_latticegen_command(self):
         cmd = latticegen_command(128, 631, 3)
