@@ -47,8 +47,10 @@ reduced: Lovász' condition holds, while some $`|\mu_{ij}|`$ can be large. latre
 the basis once, so that $`|\mu_{ij}| \le 1/2`$ up to rounding. Seysen's reduction already
 size-reduces the superdiagonal of the R-factor [DPS25, Remark 2], which is all that Lovász'
 condition depends on, so the condition still holds afterwards. Both conditions are checked on the
-size-reduced R-factor before the basis is returned. `--weak` skips this step and returns BLASter's
-weakly reduced output.
+size-reduced R-factor before the basis is returned. That R-factor comes from a QR decomposition in
+double precision, or in double-double precision when the rounding errors of the former may exceed
+$`2^{-20}`$ of a diagonal entry (see [Issues found](#issues-found)). `--weak` skips this step and
+returns BLASter's weakly reduced output.
 
 Before the reduction, a q-ary basis with its q-vectors $`q\,\mathbf{e}_j`$ after all the other
 vectors, the layout of fplll's `latticegen` and of `generate::qary`, is reversed, as BLASter
@@ -183,6 +185,16 @@ attempt. A segment size given explicitly is used as it is.
 
 ## Issues found
 
+- **The final check could decide on an inaccurate R-factor.** Up to 0.2.0, it checked the
+  conditions on an R-factor computed in double precision, whose rounding errors in column $`i`$
+  are of order $`16 n \varepsilon \lVert\mathbf{b}_i\rVert`$, without bounding them. For bases
+  whose vectors are far longer than their Gram–Schmidt norms, those errors exceed the margins of
+  the conditions. A development version of latred that reduces q-ary bases with larger moduli
+  returned such a basis of dimension 1024 with a 42-bit modulus as reduced, with
+  $`|\mu_{ij}|`$ up to 0.5187 and a Lovász ratio of 0.9874. Since 0.2.1 the final check bounds
+  those errors and computes the R-factor in double-double precision when they may exceed
+  $`2^{-20}`$ of a diagonal entry. latred 0.2.0 rejects such bases at the start, with its rank
+  check, and on 357 q-ary bases near its limits it returned no wrong output.
 - **The recursive size reduction's R-factor can drift from its transformation.** The size
   reduction of [DPS25, App. A] applies, for each pair of halves of an interval, coefficients
   relative to the already reduced left half to the R-factor in double precision, and composes the

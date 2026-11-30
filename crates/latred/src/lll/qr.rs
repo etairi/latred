@@ -14,6 +14,7 @@
 //! [`dense`](super::dense)), and so do large ones on several threads, where its coarse-grained
 //! parallelism makes it faster than faer's sequential decomposition.
 
+use crate::dd::Dd;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::qr::no_pivoting::factor::{
     qr_in_place, qr_in_place_scratch, recommended_block_size,
@@ -321,11 +322,152 @@ impl Qr {
     }
 }
 
+/// The R-factor of the basis, row-major n × d, computed in double-double precision and rounded to
+/// doubles, for when the decomposition in double precision is too inaccurate (see
+/// [`error_bound`]): Householder reflections on the coordinates after the first `skip`, whose
+/// rows are extracted exactly as in [`Qr::r_factor_skip`].
+pub(crate) fn r_factor_dd(
+    basis: &[i64],
+    n: usize,
+    d: usize,
+    skip: usize,
+    r: &mut Mat<f64>,
+) -> Result<()> {
+    let (m, len0) = (n - skip, d - skip);
+    // Row j of `a` holds the coordinates after `skip` of basis vector skip + j.
+    let mut a: Vec<Dd> = (skip..n)
+        .flat_map(|i| {
+            basis[i * d + skip..(i + 1) * d]
+                .iter()
+                .map(|&x| Dd::from_i64(x))
+        })
+        .collect();
+    let mut rr = vec![Dd::ZERO; m * m];
+    let mut v = vec![Dd::ZERO; len0];
+    for k in 0..m {
+        let len = len0 - k;
+        let x = &a[k * len0 + k..(k + 1) * len0];
+        let norm = x.iter().fold(Dd::ZERO, |s, &xi| s + xi * xi).sqrt();
+        if !norm.is_finite() {
+            return Err(Error::Precision(
+                "non-finite value in the double-double QR decomposition".into(),
+            ));
+        }
+        // Reflect x onto alpha e_1 with alpha = -sign(x_0) ||x||, the stable choice.
+        let alpha = if x[0] < Dd::ZERO { norm } else { -norm };
+        v[..len].copy_from_slice(x);
+        v[0] = v[0] - alpha;
+        let vtv = v[..len].iter().fold(Dd::ZERO, |s, &vi| s + vi * vi);
+        rr[k * m + k] = alpha;
+        if vtv.to_f64() != 0.0 && k + 1 < m {
+            let v = &v[..len];
+            a[(k + 1) * len0..].par_chunks_mut(len0).for_each(|row| {
+                let y = &mut row[k..];
+                let w = v
+                    .iter()
+                    .zip(y.iter())
+                    .fold(Dd::ZERO, |s, (&vi, &yi)| s + vi * yi);
+                let f = (w + w) / vtv;
+                for (yi, &vi) in y.iter_mut().zip(v) {
+                    *yi = *yi - f * vi;
+                }
+            });
+        }
+        for j in k + 1..m {
+            rr[k * m + j] = a[j * len0 + k];
+        }
+    }
+    for j in 0..n {
+        let dst = r.col_as_slice_mut(j);
+        dst.fill(0.0);
+        if j < skip {
+            dst[j] = (basis[j * d + j] as f64).abs();
+            continue;
+        }
+        for (i, x) in dst[..skip].iter_mut().enumerate() {
+            let c = basis[j * d + i] as f64;
+            *x = if basis[i * d + i] < 0 { -c } else { c };
+        }
+        // A nonnegative diagonal: row i of the block negated where its diagonal entry is negative.
+        let jj = j - skip;
+        for (ii, x) in dst[skip..=j].iter_mut().enumerate() {
+            let y = rr[ii * m + jj].to_f64();
+            *x = if rr[ii * m + ii] < Dd::ZERO { -y } else { y };
+        }
+    }
+    Ok(())
+}
+
+/// A bound on the relative rounding error of the R-factor `r` of the basis (row-major n × d) as
+/// [`Qr::r_factor_skip`] computes it with the head `skip`: the largest
+/// $`16 n \varepsilon \|\mathbf{b}_i'\| / R_{ii}`$ over the vectors after the head, with
+/// $`\mathbf{b}_i'`$ the coordinates of $`\mathbf{b}_i`$ after `skip`, which are the ones
+/// factored.
+pub(crate) fn error_bound(basis: &[i64], n: usize, d: usize, skip: usize, r: &Mat<f64>) -> f64 {
+    (skip..n)
+        .map(|i| {
+            let norm = basis[i * d + skip..(i + 1) * d]
+                .iter()
+                .map(|&x| (x as f64) * (x as f64))
+                .sum::<f64>()
+                .sqrt();
+            16.0 * n as f64 * f64::EPSILON * norm / r[(i, i)]
+        })
+        .fold(0.0, f64::max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// The R-factor reproduces the Gram matrix of the basis.
+    /// The double-double R-factor agrees with the generic one of `gso` without a head, and with
+    /// the double-precision one on a well-conditioned basis with a head.
+    #[test]
+    fn double_double_r_factor() {
+        use crate::gso;
+        use crate::rng::Rng;
+        let mut rng = Rng::new(5);
+        let (n, d) = (40, 44);
+        let basis: Vec<i64> = (0..n * d).map(|_| rng.range_i64(-1000, 1000)).collect();
+        let mut r = Mat::zeros(n, n);
+        r_factor_dd(&basis, n, d, 0, &mut r).unwrap();
+        let g =
+            gso::r_factor::<Dd>(&crate::IntMatrix::from_vec(n, d, basis.clone()).unwrap()).unwrap();
+        for j in 0..n {
+            for i in 0..=j {
+                let e = g.get(i, j).to_f64();
+                assert!(
+                    (r[(i, j)] - e).abs() <= 1e-15 * (1.0 + e.abs()),
+                    "({i}, {j})"
+                );
+            }
+        }
+        // A head of 5 vectors c e_i, then random rows.
+        let mut b2 = vec![0i64; n * d];
+        for i in 0..5 {
+            b2[i * d + i] = if i % 2 == 0 { 97 } else { -97 };
+        }
+        for x in b2[5 * d..].iter_mut() {
+            *x = rng.range_i64(-50, 50);
+        }
+        let mut rd = Mat::zeros(n, n);
+        r_factor_dd(&b2, n, d, 5, &mut rd).unwrap();
+        let mut rf = Mat::zeros(n, n);
+        Qr::new(n, d, Par::Seq)
+            .r_factor_skip(&b2, 5, &mut rf)
+            .unwrap();
+        for j in 0..n {
+            for i in 0..=j {
+                assert!(
+                    (rd[(i, j)] - rf[(i, j)]).abs() <= 1e-9 * (1.0 + rf[(i, i)].abs()),
+                    "({i}, {j})"
+                );
+            }
+        }
+        assert!(error_bound(&b2, n, d, 5, &rf) < 1e-9);
+    }
+
     #[test]
     fn r_factor_matches_the_gram_matrix() {
         let mut rng = crate::rng::Rng::new(5);

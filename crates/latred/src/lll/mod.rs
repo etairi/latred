@@ -112,6 +112,10 @@ fn auto_segment(n: usize) -> usize {
 
 /// The size-reduction bound that the final check accepts, $`\eta = 0.51`$ as in fplll.
 const ETA: f64 = 0.51;
+
+/// The largest relative rounding error, as [`qr::error_bound`] bounds it, of the R-factor that
+/// the final check decides on before it is computed in double-double instead, $`2^{-20}`$.
+const FINAL_TOLERANCE: f64 = 9.5367431640625e-7;
 /// Consecutive iterations without a decrease of the potential after which [`reduce`] fails.
 const MAX_STALLED: usize = 4;
 /// The primes that tell a dependent basis from one beyond double precision: rank deficient
@@ -840,6 +844,11 @@ impl<'p> Driver<'p> {
         let res = (|| {
             let (n, h) = (self.n, self.head);
             self.qr.r_factor_skip(&self.basis, h, &mut self.r)?;
+            // The checks below decide on this R-factor, so it must be accurate: when its rounding
+            // errors may reach 2^-20 of a diagonal entry, it is computed in double-double.
+            if qr::error_bound(&self.basis, n, self.d, h, &self.r) > FINAL_TOLERANCE {
+                qr::r_factor_dd(&self.basis, n, self.d, h, &mut self.r)?;
+            }
             // The trailing block, then the head as in the global step: the coordinates of the
             // vectors after the head, reduced modulo its entries, give |mu_ji| <= 1/2 against it.
             let err = global::size_reduce_columns(
