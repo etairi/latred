@@ -62,12 +62,9 @@ latred is tested on Linux, macOS and Windows, with Rust 1.88 and later.
   double-double only in its fallbacks, which limits the lattices it can reduce [DPS25, Sec. 5.4].
   Beyond that limit it returns an error.
 - The reduction itself runs in 64-bit or 128-bit integers: a basis whose reduced vectors have
-  entries beyond about 2¹²⁴, such as an NTRU-like basis with a 128-bit modulus, fails, and so do
-  NTRU-like bases of dimension 512 with 62-bit moduli, whose global steps need coefficients
-  beyond 2⁶².
+  entries beyond about 2¹²⁴, such as an NTRU-like basis with a 128-bit modulus, fails.
 - The final check of the LLL conditions rests on an estimate of the rounding errors, not on a
-  proof, and with `--global size` that estimate can be far too small. `latred verify` and FLINT
-  check outputs independently: [docs/reduction.md](https://github.com/etairi/latred/blob/main/docs/reduction.md#limitations)
+  proof. `latred verify` and FLINT check outputs independently: [docs/reduction.md](https://github.com/etairi/latred/blob/main/docs/reduction.md#limitations)
   gives the measurements.
 - The verifier's lattice check is randomized, and its LLL check is exact only up to rank 64 by
   default. [docs/verification.md](https://github.com/etairi/latred/blob/main/docs/verification.md#limitations) gives the details.

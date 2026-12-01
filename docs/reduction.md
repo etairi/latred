@@ -98,13 +98,26 @@ otherwise repeats itself with more:
    moduli, with $`2^{30}`$ these were reduced.
 3. **Double-double R-factors.** A 128-bit reduction computes the R-factor in double-double
    precision after an iteration without progress, and when the coefficients of a global step
-   leave their range. One that still runs out of precision, or whose global step's 64-bit
-   transformation overflows, is repeated in a careful mode that computes in double-double every
-   R-factor whose rounding errors may exceed $`2^{-10}`$ of a diagonal entry (see below). Doing so
-   in every iteration made a q-ary basis of dimension 2048 with a 42-bit modulus nine times
-   slower, and the estimate is pessimistic: on q-ary bases of dimension 512 with 46-bit moduli it
-   exceeded 1 in most iterations, while double precision succeeded there four times faster.
-4. **Lifting.** A reduction that fails in all these attempts is repeated by lifting (see
+   leave their range or its 64-bit transformation overflows. One that still runs out of
+   precision is repeated in a careful mode that computes in double-double every R-factor whose
+   rounding errors may exceed $`2^{-10}`$ of a diagonal entry (see below). Doing so in every
+   iteration made a q-ary basis of dimension 2048 with a 42-bit modulus nine times slower, and
+   the estimate is pessimistic: on q-ary bases of dimension 512 with 46-bit moduli it exceeded 1
+   in most iterations, while double precision succeeded there four times faster.
+4. **128-bit global steps.** A global step of a 128-bit reduction whose coefficients leave the
+   range of a 64-bit transformation even on a double-double R-factor is Seysen's reduction with a
+   128-bit transformation, with coefficients up to $`2^{100}`$. It is applied in 128-bit
+   arithmetic, each entry summed modulo $`2^{128}`$ and in double precision, where a bound on the
+   rounding errors of the latter shows the entry below $`2^{126}`$, so that the former is exact
+   even when partial sums exceed 128 bits. NTRU-like bases of dimension 512 with 62-bit moduli
+   need such steps: their reduction moves the short vectors of the lattice to the front, with
+   Gram–Schmidt norms near 1, while later vectors still have entries of 62 bits and more, and
+   their global steps needed coefficients beyond $`2^{62}`$, up to $`2^{66.4}`$ in the runs
+   traced. Capping the segments' transformations lower, so that the vectors grow less between
+   global steps, only moved the limit: with $`2^{16}`$ instead of $`2^{30}`$, one of three such
+   bases was reduced, and the other two only with $`2^{8}`$, in about 2,300 iterations each,
+   against 330 to 1,050 iterations with 128-bit global steps.
+5. **Lifting.** A reduction that fails in all these attempts is repeated by lifting (see
    [Entries of any size](#entries-of-any-size)), unless `Params::lift` is `Lift::Never`, and its
    first error is returned if that fails too.
 
@@ -397,12 +410,15 @@ attempt. A segment size given explicitly is used as it is.
 - **Integer width.** The reduction itself runs in 64-bit or 128-bit integers. `reduce_big` takes
   entries of any size, but a basis whose reduced vectors have entries beyond about $`2^{124}`$,
   such as an NTRU-like basis with a 128-bit modulus, fails. `reduce` returns 64-bit entries only.
-- **Large coefficients.** The global steps keep their transformation in 64-bit integers, with
-  rounding coefficients up to $`2^{62}`$ in 128-bit reductions. NTRU-like bases of dimension 512
-  with 62-bit moduli need larger ones, with Seysen's reduction and with size reduction alike, and
-  fail with a `Precision` error. More precision does not help: in a development version that
-  computes Seysen's step in double-double, the coefficients on three such bases still reached
-  $`2^{62.7}`$, $`2^{64.0}`$ and $`2^{65.1}`$.
+- **Large coefficients.** A global step with a 128-bit transformation takes coefficients up to
+  $`2^{100}`$, but the entries of that transformation compose them, as
+  $`\mathbf{W}_{12} = \mathbf{W}_{11} \mathbf{U}_{12}'`$ in Seysen's reduction [DPS25, Alg. 1], and
+  can exceed 128 bits where two large coefficients meet, even when the vectors they produce are
+  short. Such a step fails with an `Overflow` error. Applying the reductions of the tree level by
+  level would avoid this, but has not been needed on the bases tried. More precision does not
+  reduce the coefficients: in a development version that computes Seysen's step in double-double,
+  they still reached $`2^{62.7}`$, $`2^{64.0}`$ and $`2^{65.1}`$ on the NTRU-like bases of
+  dimension 512 with 62-bit moduli.
 - **Larger moduli in higher dimensions.** The segment reductions and Seysen's step compute in
   double precision even when the R-factor comes from a double-double QR decomposition. q-ary
   bases of dimension 1024 were reduced up to 60-bit moduli. At 61 and 62 bits the iterations

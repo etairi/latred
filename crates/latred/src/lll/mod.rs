@@ -1067,10 +1067,10 @@ impl<'p, I: Int> Driver<'p, I> {
     /// Seysen's reduction with a 128-bit transformation, with coefficients up to
     /// [`global::WIDER`], for a global step of a 128-bit reduction whose coefficients exceed
     /// $`2^{62}`$ even on a double-double R-factor. On NTRU-like bases of dimension 512 with
-    /// 62-bit moduli they reached $`2^{62.7}`$ to $`2^{66.4}`$: their reduction moves the short
-    /// vectors of the lattice to the front, where the Gram–Schmidt norms are about 1, while later
-    /// vectors still have entries of 62 bits and more. The transformation is applied exactly in
-    /// 128-bit arithmetic ([`apply_rows_wide`]), which is slower than the 64-bit products, but
+    /// 62-bit moduli they reached up to $`2^{66.4}`$ in the runs traced: their reduction moves the
+    /// short vectors of the lattice to the front, where the Gram–Schmidt norms are about 1, while
+    /// later vectors still have entries of 62 bits and more. The transformation is applied exactly
+    /// in 128-bit arithmetic ([`apply_rows_wide`]), which is slower than the 64-bit products, but
     /// such steps are rare.
     fn global_step_wide(&mut self) -> Result<()> {
         let (n, h) = (self.n, self.head);
