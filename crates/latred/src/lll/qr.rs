@@ -412,11 +412,15 @@ pub(crate) fn r_factor_dd<I: Int>(
     Ok(())
 }
 
-/// A bound on the relative rounding error of the R-factor `r` of the basis (row-major n × d) as
-/// [`Qr::r_factor_skip`] computes it with the head `skip`: the largest
-/// $`16 n \varepsilon \|\mathbf{b}_i'\| / R_{ii}`$ over the vectors after the head, with
-/// $`\mathbf{b}_i'`$ the coordinates of $`\mathbf{b}_i`$ after `skip`, which are the ones
-/// factored. It is the criterion of the rank check, used as a relative error.
+/// A bound on the rounding errors of the R-factor `r` of the basis (row-major n × d) as
+/// [`Qr::r_factor_skip`] computes it with the head `skip`, relative to the diagonal entry of their
+/// row: the largest $`16 n \varepsilon \|\mathbf{b}_j'\| / R_{ii}`$ over $`i \le j`$ after the
+/// head, with $`\mathbf{b}_j'`$ the coordinates of $`\mathbf{b}_j`$ after `skip`, which are the
+/// ones factored. Householder's decomposition is the exact one of a basis whose vectors moved by
+/// up to $`16 n \varepsilon \|\mathbf{b}_j'\|`$ (to first order), which moves $`R_{ij}`$, and so
+/// $`\mu_{ji} = R_{ij} / R_{ii}`$, by about that much over $`R_{ii}`$. A later vector much longer
+/// than an earlier Gram–Schmidt vector, as in NTRU-like bases whose short vectors come first,
+/// makes this far larger than for $`i = j`$ alone.
 pub(crate) fn error_bound<I: Int>(
     basis: &[I],
     n: usize,
@@ -424,14 +428,16 @@ pub(crate) fn error_bound<I: Int>(
     skip: usize,
     r: &Mat<f64>,
 ) -> f64 {
+    let mut min_diag = f64::INFINITY;
     (skip..n)
-        .map(|i| {
-            let norm = basis[i * d + skip..(i + 1) * d]
+        .map(|j| {
+            min_diag = min_diag.min(r[(j, j)]);
+            let norm = basis[j * d + skip..(j + 1) * d]
                 .iter()
                 .map(|&x| x.to_f64() * x.to_f64())
                 .sum::<f64>()
                 .sqrt();
-            16.0 * n as f64 * f64::EPSILON * norm / r[(i, i)]
+            16.0 * n as f64 * f64::EPSILON * norm / min_diag
         })
         .fold(0.0, f64::max)
 }

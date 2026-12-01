@@ -422,25 +422,28 @@ pub(crate) fn size_reduce(
 
 /// Size-reduces the R-factor `r` column by column, each column with Babai's nearest plane
 /// algorithm against the R-factor as given, all columns in parallel, and writes the coefficients
-/// into `w` (arguments as for [`seysen`]). Returns a bound on the rounding error of the new
-/// $`R_{ij} / R_{ii}`$.
+/// into `w` (arguments as for [`seysen`]). Returns a bound on the error of the new
+/// $`R_{ij} / R_{ii}`$, from its rounding and from `r_err`, a bound on the errors of the entries
+/// of `r` relative to the diagonal entry of their row.
 ///
 /// Unlike [`size_reduce`], whose recursion applies coefficients relative to already reduced blocks
 /// to the R-factor in double precision while it composes the transformation exactly, every
 /// intermediate value here is a partial sum of the new R-factor $`\mathbf{R}\mathbf{W}`$, so the
 /// result stays consistent with $`\mathbf{W}`$. With $`\rho_i = \max_k |R_{ik}| / R_{ii}`$ and
 /// the coefficients $`u`$ of column $`j`$, the error of entry $`(i, j)`$ relative to $`R_{ii}`$
-/// is below $`m \varepsilon \rho_i (1 + \sum |u|)`$, and the returned bound is the largest of
-/// these.
+/// is below $`m \varepsilon \rho_i (1 + \sum |u|)`$. The errors of `r` add up to `r_err`
+/// $`(1 + \sum |u|)`$ to it, since the new column is the old one plus $`\sum u_k`$ times column
+/// $`k`$. The returned bound is the largest sum of the two.
 pub(crate) fn size_reduce_columns(
     mut r: MatMut<'_, f64>,
     w: &mut [i64],
     stride: usize,
     bound: f64,
+    r_err: f64,
 ) -> Result<f64> {
     let m = r.nrows();
     if m < 2 {
-        return Ok(0.0);
+        return Ok(r_err);
     }
     let r0 = r.rb().to_owned();
     let rho: Vec<f64> = (0..m)
@@ -477,7 +480,7 @@ pub(crate) fn size_reduce_columns(
             .zip(&t)
             .for_each(|(x, &y)| *x = y);
         w[j * stride..j * stride + j].copy_from_slice(&u);
-        bound = bound.max(m as f64 * f64::EPSILON * rho_max * total);
+        bound = bound.max((m as f64 * f64::EPSILON * rho_max + r_err) * total);
     }
     Ok(bound)
 }

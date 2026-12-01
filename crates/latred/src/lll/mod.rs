@@ -119,6 +119,10 @@ const ETA: f64 = 0.51;
 /// the final check decides on before it is computed in double-double instead, $`2^{-20}`$.
 const FINAL_TOLERANCE: f64 = 9.5367431640625e-7;
 
+/// The ratio of the unit roundoffs of double-double and double precision, $`2^{-52}`$, by which
+/// [`qr::error_bound`] scales for an R-factor computed in double-double.
+const DD_RATIO: f64 = 2.220446049250313e-16;
+
 /// The bound on the rounding errors of a double R-factor beyond which the careful attempt of a
 /// 128-bit reduction computes it in double-double, $`2^{-10}`$, see [`Driver::careful`].
 const CAREFUL_TOLERANCE: f64 = 0.0009765625;
@@ -1124,9 +1128,18 @@ impl<'p, I: Int> Driver<'p, I> {
             let (n, h) = (self.n, self.head);
             self.qr.r_factor_skip(&self.basis, h, &mut self.r)?;
             // The checks below decide on this R-factor, so it must be accurate: when its rounding
-            // errors may reach 2^-20 of a diagonal entry, it is computed in double-double.
-            if qr::error_bound(&self.basis, n, self.d, h, &self.r) > FINAL_TOLERANCE {
+            // errors may reach 2^-20 of a diagonal entry of their row, it is computed in
+            // double-double, whose rounding errors are 2^-52 times smaller.
+            let mut r_err = qr::error_bound(&self.basis, n, self.d, h, &self.r);
+            if r_err > FINAL_TOLERANCE {
                 qr::r_factor_dd(&self.basis, n, self.d, h, &mut self.r)?;
+                r_err = qr::error_bound(&self.basis, n, self.d, h, &self.r) * DD_RATIO;
+                if r_err > FINAL_TOLERANCE {
+                    return Err(Error::Precision(format!(
+                        "the final check needs more than double-double precision: the R-factor \
+                         may be off by {r_err:.1e} of a diagonal entry"
+                    )));
+                }
             }
             // The trailing block, then the head as in the global step: the coordinates of the
             // vectors after the head, reduced modulo its entries, give |mu_ji| <= 1/2 against it.
@@ -1135,6 +1148,7 @@ impl<'p, I: Int> Driver<'p, I> {
                 &mut self.w[h * n + h..],
                 n,
                 Self::coefficient_bound(),
+                r_err,
             )?;
             if !(global::max_mu(self.r.as_ref().submatrix(h, h, n - h, n - h)) + err <= ETA
                 && global::is_weakly_reduced(self.r.as_ref(), self.p.delta))
