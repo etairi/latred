@@ -75,6 +75,7 @@
 mod bench;
 pub(crate) mod dense;
 mod global;
+mod lift;
 mod local;
 mod propagate;
 mod qary;
@@ -90,7 +91,8 @@ use crate::rng::Rng;
 use crate::stats::{log_potential, profile_from_diagonal};
 use crate::verify::modp::{random_prime, rank_mod};
 use crate::verify::{QaryStructure, detect_qary};
-use crate::{Error, IntMatrix, Result, intmul};
+use crate::{BigMatrix, Error, IntMatrix, Result, intmul};
+pub use lift::{reduce_big, reduce_big_with};
 pub use local::DeepTest;
 use local::{KernelError, Segment};
 
@@ -200,6 +202,26 @@ pub struct Params {
     pub max_iterations: usize,
     /// The order of the input vectors. Default [`InputOrder::Auto`].
     pub order: InputOrder,
+    /// When to reduce by lifting, see [`reduce_big`]. Default [`Lift::Auto`].
+    pub lift: Lift,
+    /// The bit length to which lifting scales the columns of the basis, at most 62, or 0 (the
+    /// default) to choose it from the number of vectors, see [`reduce_big`].
+    pub lift_bits: u32,
+}
+
+/// When [`reduce`] and [`reduce_big`] reduce by lifting, see [`reduce_big`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Lift {
+    /// When the reduction of the basis itself fails for lack of precision or of 128-bit
+    /// integers, and from the start for a basis with entries beyond 64 bits that is not q-ary.
+    #[default]
+    Auto,
+    /// From the start.
+    Always,
+    /// Never: the errors of the reduction of the basis itself are returned, and a basis with
+    /// entries beyond 64 bits that is not q-ary fails with [`Error::Overflow`].
+    Never,
 }
 
 impl Default for Params {
@@ -216,6 +238,8 @@ impl Default for Params {
             transform: true,
             max_iterations: 100_000,
             order: InputOrder::Auto,
+            lift: Lift::Auto,
+            lift_bits: 0,
         }
     }
 }
@@ -236,8 +260,24 @@ pub struct Timings {
     pub global_update: Duration,
     /// The final size reduction and its check, QR decompositions included.
     pub finish: Duration,
+    /// The lifting steps of [`reduce_big`] outside their reductions: scaling the basis and
+    /// applying their transformations.
+    pub lift: Duration,
     /// The whole reduction.
     pub total: Duration,
+}
+
+impl Timings {
+    /// Adds the times of `other` to these, except the total.
+    fn add(&mut self, other: &Timings) {
+        self.qr += other.qr;
+        self.local += other.local;
+        self.local_update += other.local_update;
+        self.global += other.global;
+        self.global_update += other.global_update;
+        self.finish += other.finish;
+        self.lift += other.lift;
+    }
 }
 
 /// The state after an iteration, for [`reduce_with`].
@@ -252,15 +292,15 @@ pub struct Iteration<'a> {
     pub profile: &'a [f64],
 }
 
-/// The result of [`reduce`].
+/// The result of [`reduce`], and with [`BigMatrix`] of [`reduce_big`].
 #[derive(Clone, Debug)]
 #[non_exhaustive]
-pub struct Reduction {
+pub struct Reduction<M = IntMatrix> {
     /// The reduced basis $`\mathbf{U}\mathbf{B}`$, whose rows are the basis vectors.
-    pub basis: IntMatrix,
+    pub basis: M,
     /// The unimodular transformation $`\mathbf{U}`$, or the empty $`0 \times 0`$ matrix when
     /// [`Params::transform`] is `false`.
-    pub transform: IntMatrix,
+    pub transform: M,
     /// The number of iterations.
     pub iterations: usize,
     /// The number of threads that the reduction ran on.
@@ -271,10 +311,29 @@ pub struct Reduction {
     /// The segment size that the reduction used, see [`Params::segment`].
     pub segment: usize,
     /// Whether the reduction ran with 128-bit integers because 64-bit ones overflowed. The input
-    /// and the output fit in 64 bits either way.
+    /// and the output of [`reduce`] fit in 64 bits either way.
     pub wide: bool,
+    /// The number of lifting steps of [`reduce_big`], 0 for [`reduce`].
+    pub lifts: usize,
     /// Where the time went.
     pub timings: Timings,
+}
+
+impl Reduction {
+    /// The same result with [`BigMatrix`] entries.
+    pub fn into_big(self) -> Reduction<BigMatrix> {
+        Reduction {
+            basis: BigMatrix::from(self.basis),
+            transform: BigMatrix::from(self.transform),
+            iterations: self.iterations,
+            threads: self.threads,
+            reversed: self.reversed,
+            segment: self.segment,
+            wide: self.wide,
+            lifts: self.lifts,
+            timings: self.timings,
+        }
+    }
 }
 
 /// LLL-reduces the basis whose rows are `b`, see the [module documentation](self).
@@ -282,7 +341,10 @@ pub struct Reduction {
 /// Fails with [`Error::NotFullRank`] when the rows are linearly dependent, [`Error::Overflow`]
 /// when an entry of the output does not fit in 64 bits or an integer of the reduction does not
 /// fit in 128 bits, and [`Error::Precision`] when double precision does not suffice. A reduction
-/// whose 64-bit integers overflow is repeated with 128-bit ones, see [`Reduction::wide`].
+/// whose 64-bit integers overflow is repeated with 128-bit ones, see [`Reduction::wide`]. One
+/// that fails with [`Error::Precision`] or [`Error::Overflow`] is repeated by lifting, as
+/// [`reduce_big`] lifts, unless [`Params::lift`] is [`Lift::Never`], and the error of the first
+/// attempt is returned if that fails too.
 pub fn reduce(b: &IntMatrix, params: &Params) -> Result<Reduction> {
     reduce_with(b, params, |_| {})
 }
@@ -299,15 +361,21 @@ where
     if b.nrows() > b.ncols() {
         return Err(Error::NotFullRank);
     }
-    if params.threads == 0 {
-        reduce_ordered(b, params, &mut on_iteration)
-    } else {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(params.threads)
-            .build()
-            .map_err(|e| Error::Io(format!("cannot start {} threads: {e}", params.threads)))?;
-        pool.install(|| reduce_ordered(b, params, &mut on_iteration))
+    in_pool(params.threads, || {
+        lift::reduce_int(b, params, &mut on_iteration)
+    })
+}
+
+/// Runs `f` in a thread pool of `threads` threads, or in the current one for 0.
+fn in_pool<T: Send>(threads: usize, f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    if threads == 0 {
+        return f();
     }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|e| Error::Io(format!("cannot start {threads} threads: {e}")))?
+        .install(f)
 }
 
 /// Whether [`InputOrder::Auto`] reverses the basis with the q-ary structure `s`: its q-vectors
@@ -385,6 +453,39 @@ fn reduce_ordered(
     Ok(red)
 }
 
+/// Reduces the basis with the row-major n × d 128-bit `entries`, in 128-bit integers and with
+/// the same attempts as [`reduce_ordered`] after an overflow, in the given order.
+fn reduce_wide(
+    entries: Vec<i128>,
+    n: usize,
+    d: usize,
+    params: &Params,
+    on_iteration: &mut dyn FnMut(&Iteration<'_>),
+) -> Result<Raw<i128>> {
+    let mut inner = params.clone();
+    inner.segment = match params.segment {
+        0 => auto_segment(n),
+        l => l,
+    };
+    let start = Instant::now();
+    let (mut careful, mut attempts) = (false, 0);
+    let mut raw = loop {
+        attempts += 1;
+        let driver = Driver::<i128>::from_entries(entries.clone(), n, d, &inner, careful);
+        match driver.run_raw(on_iteration) {
+            Err(Error::Precision(_)) if !careful => careful = true,
+            Err(Error::Precision(_)) if params.segment == 0 && inner.segment != SMALL_SEGMENT => {
+                inner.segment = SMALL_SEGMENT;
+            }
+            res => break res?,
+        }
+    };
+    if attempts > 1 {
+        raw.timings.total = start.elapsed();
+    }
+    Ok(raw)
+}
+
 fn check_params(p: &Params) -> Result<()> {
     let bad = |m: String| Err(Error::Shape(m));
     if !(p.delta > 0.25 && p.delta < 1.0) {
@@ -395,6 +496,9 @@ fn check_params(p: &Params) -> Result<()> {
     }
     if p.max_iterations == 0 {
         return bad("at most 0 iterations".into());
+    }
+    if p.lift_bits > 62 {
+        return bad(format!("lift_bits = {} is above 62", p.lift_bits));
     }
     Ok(())
 }
@@ -456,9 +560,25 @@ fn identity<T: Copy + Default>(n: usize, one: T) -> Vec<T> {
     m
 }
 
+/// The output of a [`Driver`] in its own integers, see [`Driver::finish_raw`].
+struct Raw<I> {
+    /// Row-major n × d.
+    basis: Vec<I>,
+    /// Row-major n × n, or empty without [`Params::transform`].
+    transform: Vec<I>,
+    iterations: usize,
+    segment: usize,
+    timings: Timings,
+}
+
 impl<'p, I: Int> Driver<'p, I> {
     fn new(b: &IntMatrix, p: &'p Params, careful: bool) -> Self {
-        let (n, d) = (b.nrows(), b.ncols());
+        let entries = b.as_slice().iter().map(|&x| I::from_i64(x)).collect();
+        Self::from_entries(entries, b.nrows(), b.ncols(), p, careful)
+    }
+
+    /// The driver of the basis with the row-major n × d `entries`.
+    fn from_entries(entries: Vec<I>, n: usize, d: usize, p: &'p Params, careful: bool) -> Self {
         let all = rayon::current_num_threads();
         let par = match p.linalg_threads {
             0 => Par::rayon(all),
@@ -468,7 +588,7 @@ impl<'p, I: Int> Driver<'p, I> {
             p,
             n,
             d,
-            basis: b.as_slice().iter().map(|&x| I::from_i64(x)).collect(),
+            basis: entries,
             transform: if p.transform {
                 identity(n, I::from_i64(1))
             } else {
@@ -522,23 +642,52 @@ impl<'p, I: Int> Driver<'p, I> {
         self
     }
 
-    fn run(mut self, on_iteration: &mut dyn FnMut(&Iteration<'_>)) -> Result<Reduction> {
+    fn run(self, on_iteration: &mut dyn FnMut(&Iteration<'_>)) -> Result<Reduction> {
+        let (n, d, transform) = (self.n, self.d, self.p.transform);
+        let wide = I::BITS > 64;
+        let raw = self.run_raw(on_iteration)?;
+        let narrow = |v: Vec<I>, what: &str| -> Result<Vec<i64>> {
+            v.into_iter()
+                .map(|x| i64::try_from(x.to_i128()).map_err(|_| intmul::overflow(what)))
+                .collect()
+        };
+        let basis = narrow(raw.basis, "an entry of the reduced basis")?;
+        let transform = if transform {
+            let u = narrow(raw.transform, "an entry of the transformation")?;
+            IntMatrix::from_vec(n, n, u).expect("n x n entries")
+        } else {
+            IntMatrix::zeros(0, 0)
+        };
+        Ok(Reduction {
+            basis: IntMatrix::from_vec(n, d, basis).expect("n x d entries"),
+            transform,
+            iterations: raw.iterations,
+            threads: rayon::current_num_threads(),
+            reversed: false,
+            segment: raw.segment,
+            wide,
+            lifts: 0,
+            timings: raw.timings,
+        })
+    }
+
+    /// The reduction, with its output in the integers `I`.
+    fn run_raw(mut self, on_iteration: &mut dyn FnMut(&Iteration<'_>)) -> Result<Raw<I>> {
         let n = self.n;
         if n >= 2 {
             self.qr_step()?;
             self.check_rank()?;
             let iterations = self.iterate(on_iteration)?;
-            return self.finish(iterations);
+            return Ok(self.finish_raw(iterations));
         }
         if n == 1 && self.basis.iter().all(|&x| x == I::default()) {
             return Err(Error::NotFullRank);
         }
-        self.finish(0)
+        Ok(self.finish_raw(0))
     }
 
-    /// Undoes the permutation of the coordinates and returns the result in 64-bit integers, or
-    /// an overflow error when an entry does not fit.
-    fn finish(mut self, iterations: usize) -> Result<Reduction> {
+    /// Undoes the permutation of the coordinates and returns the result.
+    fn finish_raw(mut self, iterations: usize) -> Raw<I> {
         if !self.perm.is_empty() {
             let d = self.d;
             let mut row = vec![I::default(); d];
@@ -550,29 +699,13 @@ impl<'p, I: Int> Driver<'p, I> {
             }
         }
         self.timings.total = self.start.elapsed();
-        let narrow = |v: Vec<I>, what: &str| -> Result<Vec<i64>> {
-            v.into_iter()
-                .map(|x| i64::try_from(x.to_i128()).map_err(|_| intmul::overflow(what)))
-                .collect()
-        };
-        let (n, d) = (self.n, self.d);
-        let basis = narrow(self.basis, "an entry of the reduced basis")?;
-        let transform = if self.p.transform {
-            let u = narrow(self.transform, "an entry of the transformation")?;
-            IntMatrix::from_vec(n, n, u).expect("n x n entries")
-        } else {
-            IntMatrix::zeros(0, 0)
-        };
-        Ok(Reduction {
-            basis: IntMatrix::from_vec(n, d, basis).expect("n x d entries"),
-            transform,
+        Raw {
+            basis: self.basis,
+            transform: self.transform,
             iterations,
-            threads: rayon::current_num_threads(),
-            reversed: false,
             segment: self.p.segment,
-            wide: I::BITS > 64,
             timings: self.timings,
-        })
+        }
     }
 
     /// The bound on the rounding coefficients of the global step, see [`global::WIDE`].

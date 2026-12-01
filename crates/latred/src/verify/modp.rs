@@ -1,7 +1,9 @@
+use num_bigint::BigInt;
+use num_integer::Integer;
 use rayon::prelude::*;
 
-use crate::IntMatrix;
 use crate::rng::Rng;
+use crate::{BigMatrix, IntMatrix};
 
 /// Whether `n` is prime, by the deterministic Miller–Rabin test for 64-bit integers.
 pub(crate) fn is_prime(n: u64) -> bool {
@@ -188,6 +190,40 @@ pub fn unimodular_sign(u: &IntMatrix, primes: usize, seed: u64) -> Option<i8> {
     for _ in 0..primes.max(1) {
         let p = random_prime(&mut rng);
         let s = match det_mod(u, p) {
+            1 => 1,
+            x if x == p - 1 => -1,
+            _ => return None,
+        };
+        if sign != 0 && s != sign {
+            return None;
+        }
+        sign = s;
+    }
+    Some(sign)
+}
+
+/// [`unimodular_sign`] for a matrix with entries of any size: each prime sees the entries
+/// reduced modulo it. The bound on the error probability holds with $`H`$ the Hadamard bound of
+/// the matrix, so a matrix with larger entries needs more primes for the same bound.
+pub fn unimodular_sign_big(u: &BigMatrix, primes: usize, seed: u64) -> Option<i8> {
+    if u.nrows() != u.ncols() {
+        return None;
+    }
+    let mut rng = Rng::new(seed ^ 0x6465_7465_726d);
+    let mut sign = 0i8;
+    for _ in 0..primes.max(1) {
+        let p = random_prime(&mut rng);
+        let pb = BigInt::from(p);
+        let residues = u
+            .as_slice()
+            .iter()
+            .map(|x| {
+                let r = x.mod_floor(&pb);
+                i64::try_from(r).expect("a residue below a 31-bit prime")
+            })
+            .collect();
+        let m = IntMatrix::from_vec(u.nrows(), u.ncols(), residues).expect("n x n entries");
+        let s = match det_mod(&m, p) {
             1 => 1,
             x if x == p - 1 => -1,
             _ => return None,

@@ -2,8 +2,8 @@ use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 
 use crate::dd::Dd;
-use crate::gso::r_factor;
-use crate::{Error, IntMatrix, Result};
+use crate::gso::{RFactor, r_factor, r_factor_big};
+use crate::{BigMatrix, Error, IntMatrix, Result};
 
 /// The LLL conditions a basis is checked against.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,7 +71,17 @@ impl LllReport {
 /// QR decomposition in double-double arithmetic, about 106 bits, so a basis within those errors
 /// of a threshold can be reported either way. [`lll_report_exact`] is exact.
 pub fn lll_report(b: &IntMatrix, c: &LllConditions) -> Result<LllReport> {
-    let r = r_factor::<Dd>(b)?;
+    Ok(report_from_r(&r_factor::<Dd>(b)?, c))
+}
+
+/// [`lll_report`] for a basis with entries of any size, each rounded to the nearest
+/// double-double.
+pub fn lll_report_big(b: &BigMatrix, c: &LllConditions) -> Result<LllReport> {
+    Ok(report_from_r(&r_factor_big(b)?, c))
+}
+
+/// The LLL report from a double-double R-factor.
+fn report_from_r(r: &RFactor<Dd>, c: &LllConditions) -> LllReport {
     let n = r.n();
     let mut max_mu = Dd::ZERO;
     for i in 0..n {
@@ -95,7 +105,7 @@ pub fn lll_report(b: &IntMatrix, c: &LllConditions) -> Result<LllReport> {
         }
     }
     let max_mu = max_mu.to_f64();
-    Ok(LllReport {
+    LllReport {
         n,
         max_mu,
         min_lovasz,
@@ -103,7 +113,7 @@ pub fn lll_report(b: &IntMatrix, c: &LllConditions) -> Result<LllReport> {
         size_reduced: max_mu <= c.eta + c.tolerance,
         weakly_reduced: min_lovasz >= c.delta * (1.0 - c.tolerance),
         exact: false,
-    })
+    }
 }
 
 /// The LLL report of the basis whose rows are `b`, computed exactly with the fraction-free
@@ -127,6 +137,25 @@ pub fn lll_report_exact(b: &IntMatrix, c: &LllConditions) -> Result<LllReport> {
                 .collect()
         })
         .collect();
+    report_from_gram(&gram, c)
+}
+
+/// [`lll_report_exact`] for a basis with entries of any size.
+pub fn lll_report_exact_big(b: &BigMatrix, c: &LllConditions) -> Result<LllReport> {
+    let n = b.nrows();
+    let gram: Vec<Vec<BigInt>> = (0..n)
+        .map(|i| {
+            (0..=i)
+                .map(|j| b.row(i).iter().zip(b.row(j)).map(|(x, y)| x * y).sum())
+                .collect()
+        })
+        .collect();
+    report_from_gram(&gram, c)
+}
+
+/// The exact LLL report from the lower triangle of the Gram matrix, `gram[i][j]` for `j <= i`.
+fn report_from_gram(gram: &[Vec<BigInt>], c: &LllConditions) -> Result<LllReport> {
+    let n = gram.len();
     // d[i + 1] = d_i with d[0] = 1; lam[i][j] = λ_ij for j < i (0-indexed).
     let mut d = vec![BigInt::from(1); n + 1];
     let mut lam: Vec<Vec<BigInt>> = (0..n).map(|i| vec![BigInt::zero(); i]).collect();

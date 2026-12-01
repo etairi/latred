@@ -10,12 +10,18 @@
 //! 2025. <https://eprint.iacr.org/2025/774>
 
 use crate::dd::Dd;
-use crate::gso::{Real, r_factor};
-use crate::{Error, IntMatrix, Result};
+use crate::gso::{Real, r_factor, r_factor_big};
+use crate::{BigMatrix, Error, IntMatrix, Result};
 
 /// The profile of the basis whose rows are `b`, from a double-double QR decomposition.
 pub fn profile(b: &IntMatrix) -> Result<Vec<f64>> {
     let r = r_factor::<Dd>(b)?;
+    Ok((0..r.n()).map(|i| r.diag(i).log2()).collect())
+}
+
+/// [`profile`] for a basis with entries of any size, each rounded to the nearest double-double.
+pub fn profile_big(b: &BigMatrix) -> Result<Vec<f64>> {
+    let r = r_factor_big(b)?;
     Ok((0..r.n()).map(|i| r.diag(i).log2()).collect())
 }
 
@@ -111,6 +117,14 @@ pub fn quality(b: &IntMatrix) -> Result<Quality> {
     }
     let p = profile(b)?;
     Ok(quality_of_profile(&p))
+}
+
+/// [`quality`] for a basis with entries of any size, see [`profile_big`].
+pub fn quality_big(b: &BigMatrix) -> Result<Quality> {
+    if b.nrows() == 0 {
+        return Err(Error::Shape("empty basis".into()));
+    }
+    Ok(quality_of_profile(&profile_big(b)?))
 }
 
 /// The quality measures of a profile, which must not be empty.

@@ -1,0 +1,184 @@
+//! Reductions of bases with entries beyond 64 bits by lifting, see `lll::reduce_big`.
+
+use latred::lll::{Params, reduce, reduce_big};
+use latred::rng::Rng;
+use latred::verify::{LllConditions, lll_report_exact_big};
+use latred::{BigInt, BigMatrix, IntMatrix};
+
+/// A random integer of exactly `bits` bits (at least 1), of either sign when `signed`.
+fn random_big(rng: &mut Rng, bits: u64, signed: bool) -> BigInt {
+    let mut x = BigInt::from(1u8);
+    while x.bits() < bits {
+        x = (x << 31u32) + rng.range_i64(0, 1 << 31);
+    }
+    x >>= x.bits() - bits;
+    if signed && rng.range_i64(0, 2) == 1 {
+        -x
+    } else {
+        x
+    }
+}
+
+/// The determinant, by fraction-free (Bareiss) elimination.
+fn det(m: &BigMatrix) -> BigInt {
+    let n = m.nrows();
+    let mut a: Vec<Vec<BigInt>> = m.rows().map(|r| r.to_vec()).collect();
+    let (mut prev, mut sign) = (BigInt::from(1u8), 1i8);
+    for k in 0..n {
+        let Some(p) = (k..n).find(|&i| a[i][k] != BigInt::from(0u8)) else {
+            return BigInt::from(0u8);
+        };
+        if p != k {
+            a.swap(p, k);
+            sign = -sign;
+        }
+        for i in k + 1..n {
+            for j in k + 1..n {
+                a[i][j] = (&a[i][j] * &a[k][k] - &a[i][k] * &a[k][j]) / &prev;
+            }
+        }
+        prev = a[k][k].clone();
+    }
+    if sign < 0 { -prev } else { prev }
+}
+
+/// Checks that `out` is U `b` for the unimodular `u` and that it is LLL-reduced, exactly.
+fn check(b: &BigMatrix, out: &BigMatrix, u: &BigMatrix) {
+    assert_eq!(&u.mul(b).unwrap(), out, "the output is not U B");
+    let d = det(u);
+    assert!(d == BigInt::from(1) || d == BigInt::from(-1), "det U = {d}");
+    let r = lll_report_exact_big(out, &LllConditions::default()).unwrap();
+    assert!(r.lll_reduced(), "not LLL-reduced: {r:?}");
+}
+
+#[test]
+fn knapsack_bases_with_large_entries() {
+    let mut rng = Rng::new(1);
+    for (n, bits) in [(10, 100u64), (20, 300), (30, 200)] {
+        let mut b = BigMatrix::zeros(n, n + 1);
+        for i in 0..n {
+            b.set(i, 0, random_big(&mut rng, bits, false));
+            b.set(i, i + 1, BigInt::from(1u8));
+        }
+        let red = reduce_big(&b, &Params::default()).unwrap();
+        assert!(red.lifts > 0, "n = {n}, {bits} bits: no lifting");
+        assert!(
+            red.basis.max_bits() < bits / 2,
+            "n = {n}: {} bits",
+            red.basis.max_bits()
+        );
+        check(&b, &red.basis, &red.transform);
+    }
+}
+
+#[test]
+fn qary_bases_with_a_64_bit_modulus() {
+    // q = 2^64 - 59, the largest prime below 2^64.
+    let q: BigInt = (BigInt::from(1u8) << 64u32) - 59u8;
+    let mut rng = Rng::new(2);
+    for n in [8, 16, 24] {
+        let k = n / 2;
+        let mut b = BigMatrix::zeros(n, n);
+        for i in 0..n - k {
+            b.set(i, i, BigInt::from(1u8));
+            for j in n - k..n {
+                let a = random_big(&mut rng, 64, false) % &q;
+                b.set(i, j, a);
+            }
+        }
+        for i in n - k..n {
+            b.set(i, i, q.clone());
+        }
+        // Reduced directly in 128-bit integers, which keeps the q-vectors.
+        let red = reduce_big(&b, &Params::default()).unwrap();
+        assert!(red.wide && red.lifts == 0 && red.reversed);
+        check(&b, &red.basis, &red.transform);
+        // And by lifting, in the order given.
+        let mut p = Params::default();
+        p.order = latred::lll::InputOrder::AsGiven;
+        let red = reduce_big(&b, &p).unwrap();
+        check(&b, &red.basis, &red.transform);
+    }
+}
+
+#[test]
+fn uniform_bases_beyond_64_bits() {
+    // The reduced vectors are about as long as the input ones, so the lifting stops early and
+    // the reduction continues in 128-bit integers.
+    let mut rng = Rng::new(3);
+    for (n, bits) in [(6, 70u64), (12, 90)] {
+        let rows: Vec<Vec<BigInt>> = (0..n)
+            .map(|_| (0..n).map(|_| random_big(&mut rng, bits, true)).collect())
+            .collect();
+        let b = BigMatrix::from_rows(&rows).unwrap();
+        let red = reduce_big(&b, &Params::default()).unwrap();
+        assert!(red.wide);
+        check(&b, &red.basis, &red.transform);
+    }
+}
+
+#[test]
+fn scrambled_bases() {
+    // A short basis times a random unimodular matrix with large entries: the rows of the input
+    // agree in their leading bits, so its scaled copies are singular.
+    let mut rng = Rng::new(4);
+    for (n, rounds) in [(6, 40), (10, 60)] {
+        let mut b = BigMatrix::identity(n);
+        for i in 0..n {
+            b.set(i, (i + 1) % n, BigInt::from(rng.range_i64(-3, 4)));
+        }
+        let mut rows: Vec<Vec<BigInt>> = b.rows().map(|r| r.to_vec()).collect();
+        for _ in 0..rounds {
+            let (i, j) = (
+                rng.range_i64(0, n as i64 - 1) as usize,
+                rng.range_i64(0, n as i64 - 1) as usize,
+            );
+            if i == j {
+                continue;
+            }
+            let f = BigInt::from(rng.range_i64(1, 1 << 20));
+            let rj = rows[j].clone();
+            for (x, y) in rows[i].iter_mut().zip(&rj) {
+                *x += &f * y;
+            }
+        }
+        let b = BigMatrix::from_rows(&rows).unwrap();
+        assert!(b.max_bits() > 100, "{} bits", b.max_bits());
+        let red = reduce_big(&b, &Params::default()).unwrap();
+        assert!(red.basis.max_bits() <= 4, "{} bits", red.basis.max_bits());
+        check(&b, &red.basis, &red.transform);
+    }
+}
+
+#[test]
+fn small_entries_as_reduce() {
+    let mut rng = Rng::new(5);
+    let n = 12;
+    let rows: Vec<Vec<i64>> = (0..n)
+        .map(|_| (0..n).map(|_| rng.range_i64(-1000, 1000)).collect())
+        .collect();
+    let b = IntMatrix::from_rows(&rows).unwrap();
+    let p = Params::default();
+    let small = reduce(&b, &p).unwrap();
+    let big = reduce_big(&BigMatrix::from(&b), &p).unwrap();
+    assert_eq!(big.lifts, 0);
+    assert_eq!(big.basis, BigMatrix::from(&small.basis));
+    assert_eq!(big.transform, BigMatrix::from(&small.transform));
+}
+
+#[test]
+fn without_the_transformation() {
+    let mut rng = Rng::new(6);
+    let n = 16;
+    let mut b = BigMatrix::zeros(n, n + 1);
+    for i in 0..n {
+        b.set(i, 0, random_big(&mut rng, 150, false));
+        b.set(i, i + 1, BigInt::from(1u8));
+    }
+    let mut p = Params::default();
+    p.transform = false;
+    let red = reduce_big(&b, &p).unwrap();
+    assert_eq!(red.transform.nrows(), 0);
+    let with = reduce_big(&b, &Params::default()).unwrap();
+    assert_eq!(red.basis, with.basis);
+}

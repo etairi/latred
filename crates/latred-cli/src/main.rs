@@ -15,13 +15,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use latred::lll::{DeepTest, GlobalStep, InputOrder, Params, Reduction, reduce_with};
-use latred::stats::{Quality, log_potential, quality, rhf, slope};
+use latred::io::Basis;
+use latred::lll::{
+    DeepTest, GlobalStep, InputOrder, Lift, Params, Reduction, reduce_big_with, reduce_with,
+};
+use latred::stats::{Quality, log_potential, profile_big, quality, quality_big, rhf, slope};
 use latred::verify::{
     LatticeCheck, LllConditions, LllReport, TransformSource, VerifyOptions, lll_report,
-    lll_report_exact, verify,
+    lll_report_big, lll_report_exact, lll_report_exact_big, verify, verify_big,
 };
-use latred::{IntMatrix, generate, io};
+use latred::{BigMatrix, IntMatrix, generate, io};
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -134,6 +137,15 @@ struct LllArgs {
     /// on standard error.
     #[arg(short, long)]
     profile: bool,
+    /// Reduce by lifting from the start (see lll::reduce_big). By default, lifting runs when the
+    /// reduction of the basis itself fails for lack of precision, and for bases with entries
+    /// beyond 64 bits that are not q-ary.
+    #[arg(long)]
+    lift: bool,
+    /// The bit length to which lifting scales the columns, at most 62, or 0 to choose it from
+    /// the dimension.
+    #[arg(long, default_value_t = 0)]
+    lift_bits: u32,
 }
 
 #[derive(Subcommand)]
@@ -203,11 +215,12 @@ enum GenKind {
     },
 }
 
-fn read_basis(path: &PathBuf) -> Result<IntMatrix, String> {
+/// Reads a basis with entries of any size.
+fn read_basis(path: &PathBuf) -> Result<Basis, String> {
     if path.as_os_str() == "-" {
-        io::read_matrix(std::io::stdin().lock()).map_err(|e| format!("standard input: {e}"))
+        io::read_basis(std::io::stdin().lock()).map_err(|e| format!("standard input: {e}"))
     } else {
-        io::read_matrix_file(path).map_err(|e| format!("{}: {e}", path.display()))
+        io::read_basis_file(path).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
@@ -234,17 +247,34 @@ fn quality_json(q: &Quality) -> Value {
     })
 }
 
+/// A basis that can be written in fplll's format.
+trait Written {
+    fn write_to<W: Write>(&self, w: W) -> std::io::Result<()>;
+}
+
+impl Written for IntMatrix {
+    fn write_to<W: Write>(&self, w: W) -> std::io::Result<()> {
+        io::write_matrix(w, self)
+    }
+}
+
+impl Written for BigMatrix {
+    fn write_to<W: Write>(&self, w: W) -> std::io::Result<()> {
+        io::write_big_matrix(w, self)
+    }
+}
+
 /// Writes `m` in fplll's format to `path`, or to standard output.
-fn write_basis(path: Option<&PathBuf>, m: &IntMatrix) -> Result<(), String> {
+fn write_basis<M: Written>(path: Option<&PathBuf>, m: &M) -> Result<(), String> {
     let res = match path {
         Some(p) => File::create(p).and_then(|f| {
             let mut w = BufWriter::new(f);
-            io::write_matrix(&mut w, m)?;
+            m.write_to(&mut w)?;
             w.flush()
         }),
         None => {
             let mut w = BufWriter::new(std::io::stdout().lock());
-            io::write_matrix(&mut w, m).and_then(|()| w.flush())
+            m.write_to(&mut w).and_then(|()| w.flush())
         }
     };
     res.map_err(|e| match path {
@@ -256,6 +286,10 @@ fn write_basis(path: Option<&PathBuf>, m: &IntMatrix) -> Result<(), String> {
 fn run_lll(a: LllArgs) -> Result<(), String> {
     let b = read_basis(&a.input)?;
     let mut p = Params::default();
+    p.lift_bits = a.lift_bits;
+    if a.lift {
+        p.lift = Lift::Always;
+    }
     p.order = if a.no_reverse {
         InputOrder::AsGiven
     } else {
@@ -291,7 +325,7 @@ fn run_lll(a: LllArgs) -> Result<(), String> {
         format!("DeepLLL-{}", a.depth)
     };
     let mut log_error = None;
-    let red: Reduction = reduce_with(&b, &p, |it| {
+    let mut on_iteration = |it: &latred::lll::Iteration<'_>| {
         if let Some(f) = log.as_mut() {
             let line = writeln!(
                 f,
@@ -306,20 +340,57 @@ fn run_lll(a: LllArgs) -> Result<(), String> {
                 log_error.get_or_insert(e.to_string());
             }
         }
-    })
-    .map_err(|e| e.to_string())?;
+    };
+    // Bases that fit in 64 bits are reduced and written as such, unless the result does not fit:
+    // then they are lifted from the start, which returns integers of any size.
+    let red: Reduction<BigMatrix> = match b {
+        Basis::Int(m) => match reduce_with(&m, &p, &mut on_iteration) {
+            Ok(red) => {
+                finish_lll(&a, &red, &red.basis, &red.transform, || {
+                    latred::stats::profile(&red.basis)
+                })?;
+                return close_log(log, log_error);
+            }
+            Err(latred::Error::Overflow(_)) if p.lift != Lift::Never => {
+                p.lift = Lift::Always;
+                reduce_big_with(&BigMatrix::from(m), &p, &mut on_iteration)
+                    .map_err(|e| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        },
+        Basis::Big(b) => reduce_big_with(&b, &p, &mut on_iteration).map_err(|e| e.to_string())?,
+    };
+    finish_lll(&a, &red, &red.basis, &red.transform, || {
+        profile_big(&red.basis)
+    })?;
+    close_log(log, log_error)
+}
+
+/// Flushes the iteration log, or reports its first write error.
+fn close_log(log: Option<BufWriter<File>>, error: Option<String>) -> Result<(), String> {
     if let Some(mut f) = log {
         f.flush().map_err(|e| e.to_string())?;
     }
-    if let Some(e) = log_error {
-        return Err(format!("log file: {e}"));
+    match error {
+        Some(e) => Err(format!("log file: {e}")),
+        None => Ok(()),
     }
-    write_basis(a.output.as_ref(), &red.basis)?;
+}
+
+/// Writes the output of `lll` and prints its profile and statistics.
+fn finish_lll<M: Written, R>(
+    a: &LllArgs,
+    red: &Reduction<R>,
+    basis: &M,
+    transform: &M,
+    profile: impl FnOnce() -> latred::Result<Vec<f64>>,
+) -> Result<(), String> {
+    write_basis(a.output.as_ref(), basis)?;
     if let Some(path) = &a.transform {
-        write_basis(Some(path), &red.transform)?;
+        write_basis(Some(path), transform)?;
     }
     if a.profile {
-        let profile = latred::stats::profile(&red.basis).map_err(|e| e.to_string())?;
+        let profile = profile().map_err(|e| e.to_string())?;
         eprintln!(
             "{}",
             json!({ "profile": profile, "slope": slope(&profile), "rhf": rhf(&profile) })
@@ -337,6 +408,8 @@ fn run_lll(a: LllArgs) -> Result<(), String> {
                 "reversed": red.reversed,
                 "segment": red.segment,
                 "wide": red.wide,
+                "lifts": red.lifts,
+                "t_lift": s(t.lift),
                 "t_qr": s(t.qr),
                 "t_lll": s(t.local + t.local_update),
                 "t_local": s(t.local),
@@ -362,17 +435,36 @@ fn run(cli: Cli) -> Result<(Value, bool), String> {
             cond,
             profile,
         } => {
-            let b = read_basis(&file)?;
-            let q = quality(&b).map_err(|e| e.to_string())?;
-            let r = if b.nrows() <= cond.exact_up_to {
-                lll_report_exact(&b, &cond.conditions())
-            } else {
-                lll_report(&b, &cond.conditions())
-            }
-            .map_err(|e| e.to_string())?;
-            let mut out = json!({ "rows": b.nrows(), "cols": b.ncols(), "quality": quality_json(&q), "lll": lll_json(&r) });
-            if profile {
-                out["profile"] = json!(latred::stats::profile(&b).map_err(|e| e.to_string())?);
+            let c = cond.conditions();
+            let exact = |n: usize| n <= cond.exact_up_to;
+            let (rows, cols, q, r, p) = match read_basis(&file)? {
+                Basis::Int(b) => (
+                    b.nrows(),
+                    b.ncols(),
+                    quality(&b),
+                    if exact(b.nrows()) {
+                        lll_report_exact(&b, &c)
+                    } else {
+                        lll_report(&b, &c)
+                    },
+                    profile.then(|| latred::stats::profile(&b)),
+                ),
+                Basis::Big(b) => (
+                    b.nrows(),
+                    b.ncols(),
+                    quality_big(&b),
+                    if exact(b.nrows()) {
+                        lll_report_exact_big(&b, &c)
+                    } else {
+                        lll_report_big(&b, &c)
+                    },
+                    profile.then(|| profile_big(&b)),
+                ),
+            };
+            let (q, r) = (q.map_err(|e| e.to_string())?, r.map_err(|e| e.to_string())?);
+            let mut out = json!({ "rows": rows, "cols": cols, "quality": quality_json(&q), "lll": lll_json(&r) });
+            if let Some(p) = p {
+                out["profile"] = json!(p.map_err(|e| e.to_string())?);
             }
             Ok((out, true))
         }
@@ -396,7 +488,19 @@ fn run(cli: Cli) -> Result<(Value, bool), String> {
                 seed,
                 exact_up_to: cond.exact_up_to,
             };
-            let v = verify(&a, &b, u.as_ref(), &opts).map_err(|e| e.to_string())?;
+            let v = match (a, b, u) {
+                (Basis::Int(a), Basis::Int(b), None) => verify(&a, &b, None, &opts),
+                (Basis::Int(a), Basis::Int(b), Some(Basis::Int(u))) => {
+                    verify(&a, &b, Some(&u), &opts)
+                }
+                (a, b, u) => verify_big(
+                    &a.into_big(),
+                    &b.into_big(),
+                    u.map(Basis::into_big).as_ref(),
+                    &opts,
+                ),
+            }
+            .map_err(|e| e.to_string())?;
             let lattice = match &v.lattice {
                 LatticeCheck::Verified { via, det_sign } => json!({
                     "verified": true,
@@ -404,9 +508,10 @@ fn run(cli: Cli) -> Result<(Value, bool), String> {
                     "det_u": det_sign,
                 }),
                 LatticeCheck::Failed(reason) => json!({ "verified": false, "reason": reason }),
-                LatticeCheck::Unknown => {
-                    json!({ "verified": Value::Null, "reason": "no transform given and the input is not q-ary" })
-                }
+                LatticeCheck::Unknown => json!({
+                    "verified": Value::Null,
+                    "reason": "no transform given, and the input is not q-ary or has entries beyond 64 bits",
+                }),
             };
             let ok = v.lattice.is_verified()
                 && match require {

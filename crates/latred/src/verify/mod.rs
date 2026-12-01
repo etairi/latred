@@ -25,13 +25,15 @@ mod lll;
 pub(crate) mod modp;
 mod qary;
 
-pub use freivalds::transform_matches;
-pub use lll::{LllConditions, LllReport, lll_report, lll_report_exact};
-pub use modp::{det_mod, unimodular_sign};
+pub use freivalds::{transform_matches, transform_matches_big};
+pub use lll::{
+    LllConditions, LllReport, lll_report, lll_report_big, lll_report_exact, lll_report_exact_big,
+};
+pub use modp::{det_mod, unimodular_sign, unimodular_sign_big};
 pub use qary::{QaryStructure, detect_qary, qary_transform};
 
-use crate::stats::{Quality, quality};
-use crate::{Error, IntMatrix, Result};
+use crate::stats::{Quality, quality, quality_big};
+use crate::{BigMatrix, Error, IntMatrix, Result};
 
 /// Options of [`verify`].
 #[derive(Clone, Debug)]
@@ -156,6 +158,68 @@ pub fn verify(
         lattice,
         lll,
         quality: quality(output)?,
+    })
+}
+
+/// [`verify`] for bases with entries of any size. Bases and a transformation that fit in 64 bits
+/// are verified by [`verify`]. Otherwise the lattice check needs the transformation, and without
+/// one it is [`LatticeCheck::Unknown`].
+pub fn verify_big(
+    input: &BigMatrix,
+    output: &BigMatrix,
+    transform: Option<&BigMatrix>,
+    opts: &VerifyOptions,
+) -> Result<Verification> {
+    if let (Some(a), Some(b)) = (input.to_int_matrix(), output.to_int_matrix()) {
+        match transform.map(BigMatrix::to_int_matrix) {
+            None => return verify(&a, &b, None, opts),
+            Some(Some(u)) => return verify(&a, &b, Some(&u), opts),
+            Some(None) => {}
+        }
+    }
+    let (n, d) = (input.nrows(), input.ncols());
+    if output.nrows() != n || output.ncols() != d {
+        return Err(Error::Shape(format!(
+            "input is {n} x {d}, output is {} x {}",
+            output.nrows(),
+            output.ncols()
+        )));
+    }
+    if n == 0 {
+        return Err(Error::Shape("empty basis".into()));
+    }
+    let lattice = match transform {
+        Some(u) => {
+            if u.nrows() != n || u.ncols() != n {
+                return Err(Error::Shape(format!(
+                    "U is {} x {}, expected {n} x {n}",
+                    u.nrows(),
+                    u.ncols()
+                )));
+            }
+            if !transform_matches_big(input, output, u, opts.trials, opts.seed)? {
+                LatticeCheck::Failed("output is not U times input".into())
+            } else {
+                match unimodular_sign_big(u, opts.primes, opts.seed) {
+                    Some(det_sign) => LatticeCheck::Verified {
+                        via: TransformSource::Given,
+                        det_sign,
+                    },
+                    None => LatticeCheck::Failed("U is not unimodular".into()),
+                }
+            }
+        }
+        None => LatticeCheck::Unknown,
+    };
+    let lll = if n <= opts.exact_up_to {
+        lll_report_exact_big(output, &opts.conditions)?
+    } else {
+        lll_report_big(output, &opts.conditions)?
+    };
+    Ok(Verification {
+        lattice,
+        lll,
+        quality: quality_big(output)?,
     })
 }
 

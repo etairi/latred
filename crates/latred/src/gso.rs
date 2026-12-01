@@ -17,8 +17,10 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use rayon::prelude::*;
 
+use num_traits::{FromPrimitive, ToPrimitive};
+
 use crate::dd::Dd;
-use crate::{Error, IntMatrix, Result};
+use crate::{BigInt, BigMatrix, Error, IntMatrix, Result};
 
 /// The real number types the R-factor can be computed in.
 pub trait Real:
@@ -129,8 +131,52 @@ pub fn r_factor<T: Real>(b: &IntMatrix) -> Result<RFactor<T>> {
     if n > d {
         return Err(Error::NotFullRank);
     }
+    let a = b.as_slice().iter().map(|&x| T::from_i64(x)).collect();
+    let norms = b
+        .rows()
+        .map(|r| {
+            r.iter()
+                .map(|&x| (x as f64) * (x as f64))
+                .sum::<f64>()
+                .sqrt()
+        })
+        .collect::<Vec<f64>>();
+    decompose(a, &norms, n, d)
+}
+
+/// [`r_factor`] in double-double precision for a basis with entries of any size, each rounded to
+/// the nearest double-double.
+pub(crate) fn r_factor_big(b: &BigMatrix) -> Result<RFactor<Dd>> {
+    let (n, d) = (b.nrows(), b.ncols());
+    if n > d {
+        return Err(Error::NotFullRank);
+    }
+    let a = b.as_slice().par_iter().map(big_to_dd).collect();
+    let norms = b
+        .rows()
+        .map(|r| {
+            r.iter()
+                .map(|x| x.to_f64().unwrap_or(f64::INFINITY).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        })
+        .collect::<Vec<f64>>();
+    decompose(a, &norms, n, d)
+}
+
+/// The double-double nearest to `x`, or an infinite one beyond the range of doubles.
+fn big_to_dd(x: &BigInt) -> Dd {
+    let hi = x.to_f64().unwrap_or(f64::INFINITY);
+    match BigInt::from_f64(hi) {
+        Some(h) => Dd::from_f64(hi) + Dd::from_f64((x - h).to_f64().unwrap_or(0.0)),
+        None => Dd::from_f64(hi),
+    }
+}
+
+/// The R-factor of the row-major n × d matrix `a`, whose rows have the Euclidean `norms`, see
+/// [`r_factor`].
+fn decompose<T: Real>(mut a: Vec<T>, norms: &[f64], n: usize, d: usize) -> Result<RFactor<T>> {
     // Row j of `a` holds basis vector j, which is column j of the matrix being decomposed.
-    let mut a: Vec<T> = b.as_slice().iter().map(|&x| T::from_i64(x)).collect();
     let mut r = vec![T::zero(); n * n];
     let mut v = vec![T::zero(); d];
     for k in 0..n {
@@ -146,13 +192,7 @@ pub fn r_factor<T: Real>(b: &IntMatrix) -> Result<RFactor<T>> {
                 "non-finite value in the QR decomposition".into(),
             ));
         }
-        let row_norm = b
-            .row(k)
-            .iter()
-            .map(|&x| (x as f64) * (x as f64))
-            .sum::<f64>()
-            .sqrt();
-        if norm.to_f64() <= 16.0 * n as f64 * T::epsilon() * row_norm {
+        if norm.to_f64() <= 16.0 * n as f64 * T::epsilon() * norms[k] {
             return Err(Error::NotFullRank);
         }
         // Reflect x onto alpha e_1 with alpha = -sign(x_0) ||x||, the stable choice.

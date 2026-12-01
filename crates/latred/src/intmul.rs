@@ -16,6 +16,8 @@
 //! A reduction whose 64-bit integers overflow is repeated with 128-bit ones ([`Int`]). Its
 //! products take a 128-bit right factor, split as $`\mathbf{B} = 2^{62} \mathbf{B}_1 +
 //! \mathbf{B}_0`$ into two 64-bit ones ([`mul_wide`]), and keep their results in 128 bits.
+//! Products with a right factor of integers of any size split it the same way into as many
+//! 64-bit ones as needed ([`mul_big`]).
 //!
 //! # References
 //!
@@ -23,6 +25,7 @@
 //!   ASIACRYPT 2025. <https://eprint.iacr.org/2025/774>
 
 use faer::{Accum, Mat, MatRef, Par};
+use num_bigint::BigInt;
 use rayon::prelude::*;
 
 use crate::lll::dense;
@@ -281,6 +284,77 @@ pub(crate) fn mul_wide(
     Ok(())
 }
 
+/// `a` · `b` for a 64-bit left factor (`m` × `k`) and a right factor of integers of any size
+/// (`k` × `p`), exactly, in row order. The right factor is split into balanced digits,
+/// $`\mathbf{B} = \sum_t 2^{62 t} \mathbf{B}_t`$ with the entries of $`\mathbf{B}_t`$ in
+/// $`[-2^{61}, 2^{61}]`$, the products $`\mathbf{A} \mathbf{B}_t`$ are computed exactly in 128-bit
+/// integers, and their sum is formed from the top digit down. Fails with [`Error::Overflow`]
+/// when an entry of one of these products does not fit in 128 bits.
+pub(crate) fn mul_big(
+    a: &[i64],
+    b: &[BigInt],
+    m: usize,
+    k: usize,
+    p: usize,
+) -> Result<Vec<BigInt>> {
+    const SPLIT: u32 = 62;
+    debug_assert!(a.len() == m * k && b.len() == k * p);
+    let bits = b.iter().map(BigInt::bits).max().unwrap_or(0);
+    // Balanced digits of an integer of `bits` bits need one more bit for the carry.
+    let count = (bits as usize + 1).div_ceil(SPLIT as usize).max(1);
+    // digits[i * count + t]: digit t of entry i.
+    let mut digits = vec![0i64; b.len() * count];
+    digits
+        .par_chunks_mut(count)
+        .zip(b.par_iter())
+        .for_each(|(out, x)| balanced_digits(x, SPLIT, out));
+    let mut acc = vec![BigInt::default(); m * p];
+    let mut plane = vec![0i64; k * p];
+    let mut prod = vec![0i128; m * p];
+    for t in (0..count).rev() {
+        plane
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, d)| *d = digits[i * count + t]);
+        mul_into(a, &plane, m, k, p, &mut prod, Shape::General)?;
+        acc.par_iter_mut().zip(&prod).for_each(|(s, &v)| {
+            *s <<= SPLIT;
+            *s += v;
+        });
+    }
+    Ok(acc)
+}
+
+/// The balanced digits of `x` in base $`2^{s}`$, least significant first, each in
+/// $`[-2^{s-1}, 2^{s-1}]`$, into `out`, which must have room for all of them.
+fn balanced_digits(x: &BigInt, s: u32, out: &mut [i64]) {
+    let (sign, limbs) = x.to_u64_digits();
+    let mask = (1u64 << s) - 1;
+    let half = 1i64 << (s - 1);
+    let mut carry = 0i64;
+    for (t, d) in out.iter_mut().enumerate() {
+        let bit = t * s as usize;
+        let (limb, shift) = (bit / 64, (bit % 64) as u32);
+        let lo = limbs.get(limb).map_or(0, |&l| l >> shift);
+        let hi = match (shift, limbs.get(limb + 1)) {
+            (0, _) | (_, None) => 0,
+            (sh, Some(&l)) => l << (64 - sh),
+        };
+        let mut v = ((lo | hi) & mask) as i64 + carry;
+        carry = 0;
+        if v > half {
+            v -= 1 << s;
+            carry = 1;
+        }
+        *d = if sign == num_bigint::Sign::Minus {
+            -v
+        } else {
+            v
+        };
+    }
+    debug_assert_eq!(carry, 0, "not enough digits");
+}
+
 /// The product with results of type `O`, see [`mul_shaped`].
 fn mul_into<O: Out>(
     a: &[i64],
@@ -519,6 +593,61 @@ mod tests {
 
     /// [`mul_wide`] against products of big integers: equal where the result fits in 128 bits,
     /// an overflow error otherwise.
+    #[test]
+    fn big_products_match_big_integers() {
+        let mut rng = Rng::new(11);
+        let big = |rng: &mut Rng, bits: u64| -> BigInt {
+            let mut x = BigInt::from(rng.range_i64(-(1 << 40), 1 << 40));
+            while x.bits() < bits {
+                x = (x << 37u32) + rng.range_i64(0, 1 << 37);
+            }
+            let extra = x.bits() - bits;
+            x >> extra
+        };
+        for (m, k, p, abound, bbits) in [
+            (1, 1, 1, 3, 1),
+            (2, 3, 4, 1000, 61),
+            (2, 3, 4, 1000, 62),
+            (3, 3, 3, 1 << 30, 63),
+            (5, 7, 9, 1 << 20, 124),
+            (16, 40, 33, 1 << 12, 400),
+            (40, 40, 300, 1 << 40, 130),
+            (8, 8, 8, i64::MAX / 4, 1000),
+        ] {
+            let a: Vec<i64> = (0..m * k).map(|_| rng.range_i64(-abound, abound)).collect();
+            let mut b: Vec<BigInt> = (0..k * p).map(|_| big(&mut rng, bbits)).collect();
+            // Edge values: the extremes of the balanced digits, and zero.
+            b[0] = BigInt::from(1i64 << 61);
+            if b.len() > 2 {
+                b[1] = BigInt::from(-(1i64 << 61) - 1);
+                b[2] = BigInt::from(0);
+            }
+            let got = mul_big(&a, &b, m, k, p).unwrap();
+            for i in 0..m {
+                for j in 0..p {
+                    let want: BigInt = (0..k)
+                        .map(|t| BigInt::from(a[i * k + t]) * &b[t * p + j])
+                        .sum();
+                    assert_eq!(got[i * p + j], want, "({m}, {k}, {p}) entry ({i}, {j})");
+                }
+            }
+        }
+        let mut d = [0i64; 3];
+        for x in [
+            -(BigInt::from(1u8) << 123u32),
+            (BigInt::from(1u8) << 123u32) - 1,
+            BigInt::from(-5),
+        ] {
+            balanced_digits(&x, 62, &mut d);
+            let back: BigInt = d
+                .iter()
+                .rev()
+                .fold(BigInt::from(0u8), |acc, &v| (acc << 62u32) + v);
+            assert_eq!(back, x);
+            assert!(d.iter().all(|&v| v.unsigned_abs() <= 1 << 61));
+        }
+    }
+
     #[test]
     fn wide_products_match_big_integers() {
         use num_bigint::BigInt;

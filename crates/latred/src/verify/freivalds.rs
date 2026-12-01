@@ -1,7 +1,7 @@
 use num_bigint::BigInt;
 
 use crate::rng::Rng;
-use crate::{Error, IntMatrix, Result};
+use crate::{BigMatrix, Error, IntMatrix, Result};
 
 /// Whether $`\mathbf{B}' = \mathbf{U}\mathbf{B}`$ for the `input` $`\mathbf{B}`$, the `output`
 /// $`\mathbf{B}'`$ and `u` $`= \mathbf{U}`$, by `trials` Freivalds tests: for a random
@@ -51,6 +51,34 @@ pub fn transform_matches(
             if z != BigInt::from(*wi) {
                 return Ok(false);
             }
+        }
+    }
+    Ok(true)
+}
+
+/// [`transform_matches`] for matrices with entries of any size.
+pub fn transform_matches_big(
+    input: &BigMatrix,
+    output: &BigMatrix,
+    u: &BigMatrix,
+    trials: usize,
+    seed: u64,
+) -> Result<bool> {
+    let (n, d) = (input.nrows(), input.ncols());
+    if output.nrows() != n || output.ncols() != d || u.nrows() != n || u.ncols() != n {
+        return Err(Error::Shape("Freivalds test: shapes do not match".into()));
+    }
+    let mut rng = Rng::new(seed ^ 0x4672_6569_7661_6c64);
+    for _ in 0..trials.max(1) {
+        let x: Vec<BigInt> = (0..d).map(|_| BigInt::from(rng.next_u64() >> 32)).collect();
+        let times = |m: &BigMatrix, x: &[BigInt]| -> Vec<BigInt> {
+            m.rows()
+                .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+                .collect()
+        };
+        let y = times(input, &x);
+        if times(u, &y) != times(output, &x) {
+            return Ok(false);
         }
     }
     Ok(true)

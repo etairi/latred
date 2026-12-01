@@ -316,6 +316,8 @@ fn automatic_segments_fall_back_to_64() {
     let mut p = params();
     p.order = InputOrder::AsGiven;
     p.transform = false;
+    // The fallback to lifting would hide the failure of the larger segments.
+    p.lift = latred::lll::Lift::Never;
     p.segment = 96;
     let large_fails = matches!(reduce(&b, &p), Err(Error::Precision(_)));
     p.segment = 0;
