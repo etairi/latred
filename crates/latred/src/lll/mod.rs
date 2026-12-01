@@ -549,8 +549,8 @@ struct Driver<'p, I: Int> {
     /// Whether every QR decomposition of a 128-bit reduction whose rounding errors may exceed
     /// $`2^{-10}`$ (see [`qr::error_bound`]) is in double-double, in the attempt after one that
     /// ran out of precision. That bound is pessimistic: on q-ary bases of dimension 512 with
-    /// 46-bit moduli its median over the iterations was $`2^{12}`$, and double precision
-    /// succeeded there four times faster. Where it did not, as with 58-bit moduli, the vectors
+    /// 46-bit moduli it exceeded 1 in most iterations, and double precision succeeded there four
+    /// times faster. Where it did not, as with 58-bit moduli, the vectors
     /// grew until the coefficients of the global step left their range.
     careful: bool,
 }

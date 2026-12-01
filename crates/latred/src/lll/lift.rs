@@ -27,9 +27,9 @@ use crate::{BigMatrix, Error, IntMatrix, Result};
 /// transformation $`\mathbf{U}`$ of that reduction. The rows of $`\mathbf{U}\mathbf{C}`$ are
 /// short, and $`\mathbf{U}\mathbf{B}\mathbf{D}`$ differs from $`\mathbf{U}\mathbf{C}`$ by at most
 /// half the absolute row sums of $`\mathbf{U}`$, so the scaled columns of the new basis are
-/// shorter when $`\mathbf{U}`$ is small. This reduces with the most significant bits first, as in
-/// \[SMSV14\], column by column: columns that are short already, such as the identity part of a
-/// q-ary or knapsack basis, keep all their bits.
+/// shorter when $`\mathbf{U}`$ is small. This reduces with the most significant bits first, an
+/// idea of \[SMSV14\], here column by column: columns that are short already, such as the
+/// identity part of a knapsack basis, keep all their bits.
 ///
 /// The lattice stays the same, since every $`\mathbf{U}`$ is unimodular. Once every column has at
 /// most `lift_bits` bits, [`reduce`] reduces the basis itself, so the output is
@@ -38,19 +38,21 @@ use crate::{BigMatrix, Error, IntMatrix, Result};
 /// When $`\mathbf{C}`$ is too close to singular for [`reduce`], as when the rows of
 /// $`\mathbf{B}`$ agree in their leading bits, the step reduces $`(\mathbf{C} \mid \mathbf{I})`$
 /// instead, whose rows are independent, and whose reduction finds integer combinations of the
-/// rows of $`\mathbf{C}`$ with small entries. When the basis itself is too far from reduced for
-/// [`reduce`], as a basis of small entries times a unimodular matrix with large ones is, the same
-/// steps run at full scale, on $`(\mathbf{B} \mid \mathbf{I})`$, for as long as they shorten the
-/// basis, and then with narrower columns. When a step does not shorten the scaled columns, as for
-/// a basis whose reduced vectors are themselves long, the reduction continues on the full entries
-/// in 128-bit integers.
+/// rows of $`\mathbf{C}`$ with small entries. A step that still fails scales to narrower columns.
+/// When the steps stop shortening the scaled columns, the reduction continues on the full
+/// entries in 128-bit integers, which reduces bases whose reduced vectors are themselves long and
+/// lifted NTRU-like bases. Where that fails, and where the basis itself is too far from reduced
+/// for [`reduce`], as a basis of small entries times a unimodular matrix with large ones is, a
+/// basis that fits in 64 bits gets the same steps at full scale, on
+/// $`(\mathbf{B} \mid \mathbf{I})`$, for as long as they make its largest entry smaller, and
+/// then narrower columns. A reduction takes at most 1000 lifting steps.
 ///
 /// The errors are those of [`reduce`], and [`Error::Overflow`] when the reduction continues in
 /// 128-bit integers and the entries do not fit. A basis whose columns all have at most
 /// `lift_bits` bits is reduced as [`reduce`] reduces it.
 ///
 /// \[SMSV14\] Saruchi, I. Morel, D. Stehlé, G. Villard. LLL Reducing with the Most Significant
-/// Bits. ISSAC 2014. <https://doi.org/10.1145/2608628.2608645>
+/// Bits. ISSAC 2014, pages 367–374. <https://doi.org/10.1145/2608628.2608645>
 pub fn reduce_big(b: &BigMatrix, params: &Params) -> Result<Reduction<BigMatrix>> {
     reduce_big_with(b, params, |_| {})
 }
@@ -91,11 +93,14 @@ fn default_bits(n: usize) -> u64 {
 /// The narrowest width of the scaled columns.
 const MIN_BITS: u64 = 12;
 
+/// The most lifting steps of one reduction.
+const MAX_LIFTS: usize = 1000;
+
 /// How much narrower a lifting step scales the columns after a reduction ran out of precision.
 const NARROWER: u64 = 8;
 
 /// The sums over the reductions that a lifting runs.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Totals {
     iterations: usize,
     wide: bool,
@@ -208,8 +213,9 @@ fn lift_from(
     };
     let mut sums = Totals::default();
     let mut lifts = 0;
-    // The sum of the shifts before the last lifting step, at the current width.
-    let mut before = u64::MAX;
+    // The sum of the shifts before the last lifting step at the current width, and whether a
+    // step at this width shortened the scaled columns.
+    let (mut before, mut progressed) = (u64::MAX, false);
     loop {
         let t = Instant::now();
         let shifts = column_shifts(&basis, d, bits);
@@ -225,27 +231,23 @@ fn lift_from(
                 // scale on the augmented basis, whose rows are independent, for as long as they
                 // shorten it.
                 Err(e @ Error::Precision(_)) => {
-                    let longest = m.max_abs();
-                    let red = match reduce_ordered(&augmented(&m), &inner, on_iteration) {
-                        Err(Error::NotFullRank | Error::Precision(_)) => None,
-                        res => Some(res?),
-                    };
-                    if let Some(red) = red {
-                        let mut next = basis.clone();
-                        let mut next_total = total.clone();
-                        apply(&red.transform, &mut next, &mut next_total, n, d, &mut sums)?;
-                        if next.iter().map(|x| x.magnitude()).max() < Some(&longest.into()) {
-                            sums.add(&red);
-                            (basis, total) = (next, next_total);
-                            lifts += 1;
-                            continue;
-                        }
+                    if full_scale_step(
+                        &mut basis,
+                        &mut total,
+                        n,
+                        d,
+                        &inner,
+                        &mut sums,
+                        on_iteration,
+                    )? {
+                        lifts += 1;
+                        continue;
                     }
                     if bits <= MIN_BITS {
                         return Err(e);
                     }
                     bits = bits.saturating_sub(NARROWER).max(MIN_BITS);
-                    before = u64::MAX;
+                    (before, progressed) = (u64::MAX, false);
                     continue;
                 }
                 // The reduction needs 128-bit integers for its transformation.
@@ -265,10 +267,55 @@ fn lift_from(
                 res => return finish(res?, total, n, params, sums, lifts, start),
             }
         }
-        if excess >= before {
-            // The last step did not shorten the scaled columns.
-            return finish_wide(basis, total, n, d, params, sums, lifts, start, on_iteration);
+        if lifts >= MAX_LIFTS {
+            return Err(Error::Precision(format!(
+                "lifting did not converge in {MAX_LIFTS} steps"
+            )));
         }
+        if excess >= before {
+            // The last step did not shorten the scaled columns: first the reduction of the full
+            // entries in 128-bit integers, which reduces bases whose reduced vectors are about as
+            // long as the basis, and a lifted NTRU-like basis. Where that fails, as for a basis of
+            // small entries times a unimodular matrix with large ones, a basis that fits in 64
+            // bits gets steps at full scale while they shorten it, and after steps that did
+            // shorten the scaled columns, narrower ones go on.
+            let wide = finish_wide(
+                basis.clone(),
+                total.clone(),
+                n,
+                d,
+                params,
+                sums,
+                lifts,
+                start,
+                on_iteration,
+            );
+            match wide {
+                Err(e @ (Error::Precision(_) | Error::Overflow(_))) => {
+                    if full_scale_step(
+                        &mut basis,
+                        &mut total,
+                        n,
+                        d,
+                        &inner,
+                        &mut sums,
+                        on_iteration,
+                    )? {
+                        lifts += 1;
+                        (before, progressed) = (u64::MAX, false);
+                        continue;
+                    }
+                    if progressed && bits > MIN_BITS {
+                        bits = bits.saturating_sub(NARROWER).max(MIN_BITS);
+                        (before, progressed) = (u64::MAX, false);
+                        continue;
+                    }
+                    return Err(e);
+                }
+                res => return res,
+            }
+        }
+        progressed = before != u64::MAX;
         let t = Instant::now();
         let c = scaled(&basis, n, d, &shifts);
         sums.timings.lift += t.elapsed();
@@ -279,10 +326,44 @@ fn lift_from(
             res => res,
         };
         let red = match red {
-            Err(Error::NotFullRank | Error::Precision(_)) if bits > MIN_BITS => {
-                bits = bits.saturating_sub(NARROWER).max(MIN_BITS);
-                before = u64::MAX;
-                continue;
+            // Narrower columns need less precision and smaller transformations. At the narrowest
+            // width, the reduction in 128-bit integers, and then steps at full scale.
+            Err(Error::NotFullRank | Error::Precision(_) | Error::Overflow(_)) => {
+                if bits > MIN_BITS {
+                    bits = bits.saturating_sub(NARROWER).max(MIN_BITS);
+                    (before, progressed) = (u64::MAX, false);
+                    continue;
+                }
+                let wide = finish_wide(
+                    basis.clone(),
+                    total.clone(),
+                    n,
+                    d,
+                    params,
+                    sums,
+                    lifts,
+                    start,
+                    on_iteration,
+                );
+                match wide {
+                    Err(e @ (Error::Precision(_) | Error::Overflow(_))) => {
+                        if full_scale_step(
+                            &mut basis,
+                            &mut total,
+                            n,
+                            d,
+                            &inner,
+                            &mut sums,
+                            on_iteration,
+                        )? {
+                            lifts += 1;
+                            (before, progressed) = (u64::MAX, false);
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    res => return res,
+                }
             }
             res => res?,
         };
@@ -291,6 +372,46 @@ fn lift_from(
         lifts += 1;
         before = excess;
     }
+}
+
+/// A step at full scale: when the basis fits in 64 bits, reduces $`(\mathbf{B} \mid \mathbf{I})`$,
+/// whose rows are independent, and applies the transformation if it makes the largest entry of
+/// the basis smaller. Returns whether it did.
+fn full_scale_step(
+    basis: &mut Vec<BigInt>,
+    total: &mut Vec<BigInt>,
+    n: usize,
+    d: usize,
+    inner: &Params,
+    sums: &mut Totals,
+    on_iteration: &mut dyn FnMut(&Iteration<'_>),
+) -> Result<bool> {
+    let Some(entries) = basis
+        .iter()
+        .map(ToPrimitive::to_i64)
+        .collect::<Option<Vec<i64>>>()
+    else {
+        return Ok(false);
+    };
+    let m = IntMatrix::from_vec(n, d, entries)?;
+    let red = match reduce_ordered(&augmented(&m), inner, on_iteration) {
+        Err(Error::NotFullRank | Error::Precision(_) | Error::Overflow(_)) => return Ok(false),
+        res => res?,
+    };
+    let (mut next, mut next_total) = (basis.clone(), total.clone());
+    apply(&red.transform, &mut next, &mut next_total, n, d, sums)?;
+    let longest = BigUint::from(m.max_abs());
+    if next
+        .iter()
+        .map(BigInt::magnitude)
+        .max()
+        .is_none_or(|x| *x >= longest)
+    {
+        return Ok(false);
+    }
+    sums.add(&red);
+    (*basis, *total) = (next, next_total);
+    Ok(true)
 }
 
 /// Replaces the basis by `u` times it, and `total` by `u` times it unless it is empty.

@@ -344,13 +344,17 @@ fn trivial_and_invalid_inputs() {
     // Dependent rows, a zero vector and more vectors than coordinates.
     let dep = IntMatrix::from_rows(&[[1, 2, 3], [2, 4, 6], [0, 1, 1]]).unwrap();
     assert_eq!(reduce(&dep, &params()).unwrap_err(), Error::NotFullRank);
-    // Independent (determinant 1), but equal rows in double precision.
+    // Independent (determinant 1), but equal rows in double precision: lifting reduces it to a
+    // basis of Z^2.
     let big = 1i64 << 62;
     let close = IntMatrix::from_rows(&[[big, 1], [big - 1, 1]]).unwrap();
-    assert!(matches!(
-        reduce(&close, &params()),
-        Err(Error::Precision(_))
-    ));
+    let red = reduce(&close, &params()).unwrap();
+    assert!(red.lifts > 0);
+    assert_eq!(red.transform.mul(&close).unwrap(), red.basis);
+    assert_eq!(red.basis.max_abs(), 1);
+    let mut p = params();
+    p.lift = latred::lll::Lift::Never;
+    assert!(matches!(reduce(&close, &p), Err(Error::Precision(_))));
     let zero = IntMatrix::from_rows(&[[0, 0]]).unwrap();
     assert_eq!(reduce(&zero, &params()).unwrap_err(), Error::NotFullRank);
     let wide = IntMatrix::from_rows(&[[1, 0], [0, 1], [1, 1]]).unwrap();
