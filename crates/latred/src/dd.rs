@@ -123,6 +123,7 @@ impl Dd {
 
 impl Add for Dd {
     type Output = Dd;
+    #[inline]
     fn add(self, b: Dd) -> Dd {
         let (s, e) = two_sum(self.hi, b.hi);
         let (t, f) = two_sum(self.lo, b.lo);
@@ -134,6 +135,7 @@ impl Add for Dd {
 
 impl Neg for Dd {
     type Output = Dd;
+    #[inline]
     fn neg(self) -> Dd {
         Dd {
             hi: -self.hi,
@@ -144,6 +146,7 @@ impl Neg for Dd {
 
 impl Sub for Dd {
     type Output = Dd;
+    #[inline]
     fn sub(self, b: Dd) -> Dd {
         self + (-b)
     }
@@ -151,6 +154,7 @@ impl Sub for Dd {
 
 impl Mul for Dd {
     type Output = Dd;
+    #[inline]
     fn mul(self, b: Dd) -> Dd {
         let (p, e) = two_prod(self.hi, b.hi);
         let e = e + (self.hi * b.lo + self.lo * b.hi);
@@ -161,6 +165,7 @@ impl Mul for Dd {
 
 impl Div for Dd {
     type Output = Dd;
+    #[inline]
     fn div(self, b: Dd) -> Dd {
         let q1 = self.hi / b.hi;
         let r = self - b.mul_f64(q1);

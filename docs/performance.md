@@ -21,7 +21,11 @@ LLL returned it unchanged.
   the moduli of [DPS25]. S2X extends S2 to n = 2048 with the modulus 968665207 that S2 uses at
   n = 512 and 1024. S2Y has 3 bases of dimension 2048 with the modulus 4563402761, a prime above
   2<sup>32</sup>, for which flatter does reduce the bases.
-- **Tools.** latred 0.2.0 with its default parameters. BLASter at commit a3ce954 with the given
+- **Tools.** latred 0.2.0 with its default parameters. Later versions return the same bases on
+  S2, but since 0.2.1 the final check computes a double-double R-factor at dimensions 512 and
+  1024. In medians of 10 alternating runs with 8 threads, 0.2.0 took 1.90 s and 4.11 s there,
+  0.2.1 2.06 s and 4.80 s, and 0.2.2, whose double-double decomposition is faster, 2.01 s and
+  4.26 s; at dimension 256 all three took 0.43 s. BLASter at commit a3ce954 with the given
   number of threads and one BLAS thread (NumPy's OpenBLAS 0.3.34). flatter at commit d2b8026,
   with `-alpha 0.043` from n = 1024 on, as in [DPS25, Fig. 6]. fplll 5.5.0 with its defaults, on
   one thread.

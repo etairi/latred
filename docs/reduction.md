@@ -48,9 +48,27 @@ the basis once, so that $`|\mu_{ij}| \le 1/2`$ up to rounding. Seysen's reductio
 size-reduces the superdiagonal of the R-factor [DPS25, Remark 2], which is all that Lovász'
 condition depends on, so the condition still holds afterwards. Both conditions are checked on the
 size-reduced R-factor before the basis is returned. That R-factor comes from a QR decomposition in
-double precision, or in double-double precision when the rounding errors of the former may exceed
-$`2^{-20}`$ of a diagonal entry (see [Issues found](#issues-found)). `--weak` skips this step and
+double precision, or in double-double precision when the estimated rounding errors of the former
+exceed $`2^{-20}`$ of a diagonal entry (see [Issues found](#issues-found)). Both conditions allow
+for the remaining error: the bound on the $`|\mu_{ij}|`$ holds with it added, and when a Lovász
+ratio is closer to $`\delta`$ than its error, the check is repeated in double-double, where a ratio
+that close is decided as computed. With `--global size`, the basis is size-reduced at that point,
+which makes the estimate unreliable, so a Seysen step comes first. `--weak` skips this step and
 returns BLASter's weakly reduced output.
+
+**Rounding errors of the R-factor.** A Householder QR decomposition in double precision is the
+exact decomposition of a basis whose vectors moved by up to about
+$`16 n \varepsilon \lVert\mathbf{b}_j\rVert`$. With the earlier vectors held fixed, this moves
+$`R_{ij}`$, and so $`\mu_{ji} = R_{ij} / R_{ii}`$, by up to about
+$`16 n \varepsilon \lVert\mathbf{b}_j\rVert / R_{ii}`$, and latred estimates the errors of an
+R-factor by the largest of these over $`i \le j`$. This is an estimate, not a bound: the moves of
+the earlier vectors also turn the directions against which the later ones are measured, by more
+the worse the basis is conditioned. On the Seysen-reduced bases on which the final check decides,
+compared with a double-double R-factor of the basis with its coordinates reversed, the R-factors
+in double precision were 110 to 1500 times more accurate than estimated (NTRU-like, knapsack and
+uniform bases of dimension 128), and those in double-double within $`1.1 \cdot 10^{-15}`$ of a
+diagonal entry (q-ary bases of dimension 512 to 2048). On size-reduced bases it can be far too
+small (see [Limitations](#limitations)).
 
 Before the reduction, a q-ary basis with its q-vectors $`q\,\mathbf{e}_j`$ after all the other
 vectors, the layout of fplll's `latticegen` and of `generate::qary`, is reversed, as BLASter
@@ -191,10 +209,27 @@ attempt. A segment size given explicitly is used as it is.
   whose vectors are far longer than their Gram–Schmidt norms, those errors exceed the margins of
   the conditions. A development version of latred that reduces q-ary bases with larger moduli
   returned such a basis of dimension 1024 with a 42-bit modulus as reduced, with
-  $`|\mu_{ij}|`$ up to 0.5187 and a Lovász ratio of 0.9874. Since 0.2.1 the final check bounds
-  those errors and computes the R-factor in double-double precision when they may exceed
-  $`2^{-20}`$ of a diagonal entry. latred 0.2.0 rejects such bases at the start, with its rank
-  check, and on 357 q-ary bases near its limits it returned no wrong output.
+  $`|\mu_{ij}|`$ up to 0.5187 and a Lovász ratio of 0.9874, which FLINT's exact check confirmed
+  is not $`\delta`$-LLL-reduced. Since 0.2.1 the final check estimates those errors and computes
+  the R-factor in double-double precision when they may exceed $`2^{-20}`$ of a diagonal entry.
+  latred 0.2.0 rejects such bases at the start, with its rank check, and on 357 q-ary bases near
+  its limits it returned no wrong output.
+- **The estimate of the R-factor's rounding errors missed the cross terms.** The final check of
+  0.2.1 estimated them by $`16 n \varepsilon \lVert\mathbf{b}_i\rVert / R_{ii}`$, column by
+  column. An entry $`R_{ij}`$ moves with the length of the later vector $`\mathbf{b}_j`$, so
+  $`\mu_{ji}`$ moves by up to $`16 n \varepsilon \lVert\mathbf{b}_j\rVert / R_{ii}`$, far more
+  when a later vector is much longer than an earlier Gram–Schmidt vector. A development version
+  of latred returned NTRU-like bases of dimension 128 and 256 with 62-bit moduli as reduced, with
+  $`|\mu_{ij}|`$ up to 1.39 and 16.8. Since 0.2.2 the estimate takes the smallest $`R_{ii}`$ up to
+  $`j`$, and the final check adds the remaining error to the $`|\mu_{ij}|`$ and allows for it in
+  the Lovász ratios. 0.2.1's 64-bit reduction did not reach such bases: on 309 NTRU-like, knapsack
+  and uniform bases from fplll's `latticegen`, of dimension 32 to 512 with entries of 20 to 62
+  bits, it returned 169 bases, all $`\delta`$-LLL-reduced, and failed with errors on the others.
+- **The guard of 0.2.1 cost time on S2.** Its estimate asks for a double-double R-factor in the
+  final check of the S2 bases of dimension 512 and 1024, which 0.2.1's changelog said it would not
+  do on the benchmark sets: it returned the same bases as 0.2.0 but took 8% to 15% longer at
+  dimension 512 and 13% to 17% at 1024, in two comparisons. The double-double decomposition of
+  0.2.2 is faster (see the changelog).
 - **The recursive size reduction's R-factor can drift from its transformation.** The size
   reduction of [DPS25, App. A] applies, for each pair of halves of an interval, coefficients
   relative to the already reduced left half to the R-factor in double precision, and composes the
@@ -246,6 +281,18 @@ attempt. A segment size given explicitly is used as it is.
 - **Double precision.** The R-factor and the global steps use doubles, as in BLASter, which
   bounds the lattices latred can reduce. [DPS25, Sec. 5.4] maps this region for q-ary lattices.
   Outside it, latred returns a `Precision` or `Overflow` error rather than a wrong result.
+- **The final check is not a proof.** Its estimate of the R-factor's rounding errors can be far
+  too small on size-reduced bases, which are badly conditioned [DPS25, Sec. 2.2]: for a
+  size-reduced q-ary basis of dimension 1024 with a 60-bit modulus, two double-double
+  decompositions, one with the coordinates reversed, differed by 2.0 of a diagonal entry, where the
+  estimate is about $`10^{-8}`$. Up to 0.2.1, `--global size` made the final check decide on such a
+  basis: on S2 bases of dimension 256, the double-precision R-factors it accepted were off by twice
+  their estimate ($`1.4 \cdot 10^{-7}`$ against $`7.1 \cdot 10^{-8}`$), and on the larger moduli
+  that a development version reaches, by up to $`2.9 \cdot 10^{-3}`$ against
+  $`5.3 \cdot 10^{-7}`$. Since 0.2.2 a Seysen step comes first there: on the same S2 bases the
+  estimate was then 1000 to 2300 times above the error, as in the default mode, where the final
+  check always decided on a Seysen-reduced basis. `latred verify` and FLINT check the outputs
+  independently.
 - **64-bit integers.** Basis entries, and those of $`\mathbf{U}`$, must fit in 64 bits.
 - **The transformation**, when requested and the basis is not q-ary, costs as much as updating the
   basis when the basis is square.

@@ -400,16 +400,18 @@ pub(crate) fn size_reduce(
 /// intermediate value here is a partial sum of the new R-factor $`\mathbf{R}\mathbf{W}`$, so the
 /// result stays consistent with $`\mathbf{W}`$. With $`\rho_i = \max_k |R_{ik}| / R_{ii}`$ and
 /// the coefficients $`u`$ of column $`j`$, the error of entry $`(i, j)`$ relative to $`R_{ii}`$
-/// is below $`m \varepsilon \rho_i (1 + \sum |u|)`$, and the returned bound is the largest of
-/// these.
+/// is below $`m \varepsilon \rho_i (1 + \sum |u|)`$. An error `r_err` of the R-factor itself,
+/// relative to the diagonal, adds $`r_{\mathrm{err}} (1 + \sum |u|)`$, and the returned bound is the
+/// largest of these sums.
 pub(crate) fn size_reduce_columns(
     mut r: MatMut<'_, f64>,
     w: &mut [i64],
     stride: usize,
+    r_err: f64,
 ) -> Result<f64> {
     let m = r.nrows();
     if m < 2 {
-        return Ok(0.0);
+        return Ok(r_err);
     }
     let r0 = r.rb().to_owned();
     let rho: Vec<f64> = (0..m)
@@ -446,7 +448,7 @@ pub(crate) fn size_reduce_columns(
             .zip(&t)
             .for_each(|(x, &y)| *x = y);
         w[j * stride..j * stride + j].copy_from_slice(&u);
-        bound = bound.max(m as f64 * f64::EPSILON * rho_max * total);
+        bound = bound.max((m as f64 * f64::EPSILON * rho_max + r_err) * total);
     }
     Ok(bound)
 }
@@ -493,6 +495,17 @@ fn nearest_plane(
         }
     }
     Ok(())
+}
+
+/// The smallest Lovász ratio $`(R_{i,i+1}^2 + R_{i+1,i+1}^2) / R_{ii}^2`$ minus `delta`, over
+/// every $`i`$: nonnegative exactly when [`is_weakly_reduced`] holds, up to rounding.
+pub(crate) fn lovasz_margin(r: MatRef<'_, f64>, delta: f64) -> f64 {
+    (0..r.nrows().saturating_sub(1))
+        .map(|i| {
+            let (a, b, c) = (r[(i, i)], r[(i, i + 1)], r[(i + 1, i + 1)]);
+            (b * b + c * c) / (a * a) - delta
+        })
+        .fold(f64::INFINITY, f64::min)
 }
 
 /// Whether the R-factor satisfies Lovász' condition $`\delta R_{ii}^2 \le R_{i,i+1}^2 +

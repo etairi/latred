@@ -8,13 +8,15 @@ latred starts from BLASter [DPS25], a proof of concept by Ducas, Pulles and Stev
 combines segmented LLL in the style of Neumaier and Stehlé [NS16], parallel reduction of disjoint
 segments and Seysen's reduction [Sey93] as proposed by Kirchner, Espitau and Fouque [KEF21], and
 dense linear algebra for the global steps. On q-ary lattices that machine precision can handle,
-[DPS25] reports BLASter more than 10× faster than flatter [RH23] and 100× faster than fplll
-[fplll] in dimensions 256 to 1024. On the q-ary instance sets of [DPS25], extended to dimension
-2048 and measured on one shared 128-core AMD EPYC server, latred's LLL with 8 threads was 3.0× to
+[DPS25] reports BLASter more than 10× faster than flatter [RH23] and 100× faster than fplll [fplll]
+in dimensions 256 to 1024. On the q-ary instance sets of [DPS25], extended to dimension 2048 and
+measured on one shared 128-core AMD EPYC server, the LLL of latred 0.2.0 with 8 threads was 3.0× to
 60× faster than BLASter with 8 threads at every dimension from 48 to 2048, and 20× to 236× faster
 than flatter with 8 threads up to 1024. Its deep-LLL was 2.8× to 57× faster than BLASter's up to
 1024. On one thread, latred's LLL was faster than fplll at every dimension up to 1024, the largest
-that fplll has finished, by 9,500× at 1024. The tables are in
+that fplll has finished, by 9,500× at 1024. Since 0.2.1, a check of rounding errors at the end makes
+latred slower on some of these bases: with 0.2.2, by 6% and 4% on those of dimension 512 and 1024
+that were compared. The tables are in
 [docs/performance.md](https://github.com/etairi/latred/blob/main/docs/performance.md).
 
 ## Features
