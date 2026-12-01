@@ -30,6 +30,75 @@ pub(crate) const EXACT: f64 = 9_007_199_254_740_992.0;
 /// decomposition of the exact basis, and the final check computes its own.
 pub(crate) const WIDE: f64 = 4_611_686_018_427_387_904.0;
 
+/// $`2^{100}`$: the bound of a global step with a 128-bit transformation (see [`Coef`]), far
+/// below $`2^{127}`$ so that the coefficients times the entries of the basis vectors they apply to
+/// can still fit in 128 bits.
+pub(crate) const WIDER: f64 = 1_267_650_600_228_229_401_496_703_205_376.0;
+
+/// The name of a bound in messages.
+fn bound_name(bound: f64) -> String {
+    if bound == EXACT {
+        "the exact range of doubles".into()
+    } else {
+        format!("2^{}", bound.log2().round())
+    }
+}
+
+/// The entries of the transformation $`\mathbf{W}`$ of a global step: 64-bit integers, or
+/// 128-bit ones for the steps of a 128-bit reduction whose coefficients exceed [`WIDE`].
+pub(crate) trait Coef: Copy + Send + Sync + Default + PartialEq + 'static {
+    /// The rounded coefficient `u`, an integer within the bound of the step.
+    fn from_f64(u: f64) -> Self;
+    fn to_f64(self) -> f64;
+    /// `out` = `a` · `b` for the row-major matrices `a` (m × k) and `b` (k × p), exactly. Fails
+    /// with [`Error::Overflow`] when an entry of the product does not fit.
+    fn mul(a: &[Self], b: &[Self], m: usize, k: usize, p: usize, out: &mut [Self]) -> Result<()>;
+}
+
+impl Coef for i64 {
+    fn from_f64(u: f64) -> i64 {
+        u as i64
+    }
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+    fn mul(a: &[i64], b: &[i64], m: usize, k: usize, p: usize, out: &mut [i64]) -> Result<()> {
+        intmul::mul(a, b, m, k, p, out)
+    }
+}
+
+impl Coef for i128 {
+    fn from_f64(u: f64) -> i128 {
+        u as i128
+    }
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+    /// With checked 128-bit arithmetic, row by row in parallel: these products are rare, and
+    /// their entries too large for the digit products of [`intmul`].
+    fn mul(a: &[i128], b: &[i128], _: usize, k: usize, p: usize, out: &mut [i128]) -> Result<()> {
+        out.par_chunks_mut(p)
+            .zip(a.par_chunks(k))
+            .try_for_each(|(row, arow)| {
+                row.fill(0);
+                for (t, &x) in arow.iter().enumerate() {
+                    if x == 0 {
+                        continue;
+                    }
+                    for (o, &y) in row.iter_mut().zip(&b[t * p..(t + 1) * p]) {
+                        *o = x
+                            .checked_mul(y)
+                            .and_then(|v| o.checked_add(v))
+                            .ok_or_else(|| {
+                                intmul::overflow128("an entry of the global transformation")
+                            })?;
+                    }
+                }
+                Ok(())
+            })
+    }
+}
+
 /// The intervals of the iterative reductions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Ranges {
@@ -90,11 +159,7 @@ fn round_coefficient(x: f64, bound: f64) -> Result<f64> {
     } else {
         Err(Error::Precision(format!(
             "a rounding coefficient of the global step is {x:e}, beyond {}",
-            if bound == EXACT {
-                "the exact range of doubles"
-            } else {
-                "2^62"
-            }
+            bound_name(bound)
         )))
     }
 }
@@ -102,8 +167,8 @@ fn round_coefficient(x: f64, bound: f64) -> Result<f64> {
 /// The block of `w` with rows `r0..r0 + nr` and columns `c0..c0 + nc`, as doubles, with entries
 /// at most `bound`, where `w` stores columns from `base` on, each of length `n`, column-major.
 #[allow(clippy::too_many_arguments)]
-fn block_to_f64(
-    w: &[i64],
+fn block_to_f64<T: Coef>(
+    w: &[T],
     n: usize,
     r0: usize,
     base: usize,
@@ -113,13 +178,17 @@ fn block_to_f64(
     bound: f64,
 ) -> Result<Mat<f64>> {
     let col = |b: usize| &w[(c0 + b - base) * n + r0..(c0 + b - base) * n + r0 + nr];
-    if (0..nc).any(|b| col(b).iter().any(|x| x.unsigned_abs() as f64 > bound)) {
+    if (0..nc).any(|b| col(b).iter().any(|x| x.to_f64().abs() > bound)) {
         return Err(Error::Precision(format!(
             "an entry of the global transformation exceeds {}",
-            if bound == EXACT { "2^53" } else { "2^62" }
+            if bound == EXACT {
+                "2^53".into()
+            } else {
+                bound_name(bound)
+            }
         )));
     }
-    Ok(Mat::from_fn(nr, nc, |a, b| col(b)[a] as f64))
+    Ok(Mat::from_fn(nr, nc, |a, b| col(b)[a].to_f64()))
 }
 
 /// Writes the integers `x` into the block of `w` with rows from `r0` and columns from `c0`.
@@ -205,9 +274,9 @@ fn mul_w11_in_place(w: &mut [i64], n: usize, i: usize, j: usize, k: usize) -> Re
 /// It recurses over the same tree of intervals as BLASter's iterative version. The two halves of
 /// an interval are reduced in parallel, and the step that combines them runs in parallel over
 /// blocks of columns, each block with sequential products and solves.
-pub(crate) fn seysen(
+pub(crate) fn seysen<T: Coef>(
     r: MatMut<'_, f64>,
-    w: &mut [i64],
+    w: &mut [T],
     stride: usize,
     ranges: &Ranges,
     par: Par,
@@ -225,9 +294,9 @@ const PARALLEL_SPAN: usize = 64;
 /// Seysen's reduction of the interval $`[i, k)`$: `r` is its diagonal block of the R-factor and
 /// `w` holds columns $`i, \dots, k - 1`$ of $`\mathbf{W}`$, each of length $`n`$.
 #[allow(clippy::too_many_arguments)]
-fn seysen_node(
+fn seysen_node<T: Coef>(
     mut r: MatMut<'_, f64>,
-    w: &mut [i64],
+    w: &mut [T],
     n: usize,
     i: usize,
     k: usize,
@@ -241,7 +310,7 @@ fn seysen_node(
     }
     if m == 2 {
         let u = round_coefficient(-(r[(0, 1)] / r[(0, 0)]), bound)?;
-        w[n + i] = u as i64;
+        w[n + i] = T::from_f64(u);
         r[(0, 1)] += r[(0, 0)] * u;
         return Ok(());
     }
@@ -269,11 +338,11 @@ fn seysen_node(
 /// $`\mathbf{R}_{12} \gets \mathbf{S}_{12}' + \mathbf{S}_{11}\mathbf{U}_{12}'`$ and
 /// $`\mathbf{W}_{12} \gets \mathbf{W}_{11}\mathbf{U}_{12}'`$, column block by column block.
 #[allow(clippy::too_many_arguments)]
-fn combine(
+fn combine<T: Coef>(
     s11: MatRef<'_, f64>,
     r12: MatMut<'_, f64>,
-    w1: &[i64],
-    w2: &mut [i64],
+    w1: &[T],
+    w2: &mut [T],
     n: usize,
     (i, j, k): (usize, usize, usize),
     par: Par,
@@ -291,8 +360,11 @@ fn combine(
             .enumerate()
             .try_for_each(|(blk, mut sc)| {
                 let (c0, nc) = (blk * cs, sc.ncols());
-                let identity =
-                    (c0..c0 + nc).all(|c| w2[c * n + j..c * n + j + c].iter().all(|&x| x == 0));
+                let identity = (c0..c0 + nc).all(|c| {
+                    w2[c * n + j..c * n + j + c]
+                        .iter()
+                        .all(|&x| x == T::default())
+                });
                 if identity {
                     sc.copy_from(r12.submatrix(0, c0, m1, nc));
                 } else {
@@ -312,7 +384,7 @@ fn combine(
     // U12' = round(-S11^-1 S12') and R12 = S12' + S11 U12', column block by column block, with
     // U12' stored column by column, that is (U12')^T row by row. Only the nonzero columns of U12'
     // enter the product.
-    let mut xt = vec![0i64; m2 * m1];
+    let mut xt = vec![T::default(); m2 * m1];
     r12.par_col_chunks_mut(cs)
         .zip(s12.par_col_chunks(cs))
         .zip(xt.par_chunks_mut(cs * m1))
@@ -326,7 +398,7 @@ fn combine(
                 for a in 0..m1 {
                     let u = round_coefficient(-x[(a, b)], bound)?;
                     x[(a, b)] = u;
-                    xc[b * m1 + a] = u as i64;
+                    xc[b * m1 + a] = T::from_f64(u);
                     any |= u != 0.0;
                 }
                 if any {
@@ -349,18 +421,18 @@ fn combine(
     // W12 = W11 U12' exactly, as the row-major product (W12)^T = (U12')^T W11^T, where W11 stored
     // column by column is W11^T row by row, over the nonzero columns of U12' only.
     let nonzero: Vec<usize> = (0..m2)
-        .filter(|&b| xt[b * m1..(b + 1) * m1].iter().any(|&x| x != 0))
+        .filter(|&b| xt[b * m1..(b + 1) * m1].iter().any(|&x| x != T::default()))
         .collect();
-    let mut out = vec![0i64; nonzero.len() * m1];
+    let mut out = vec![T::default(); nonzero.len() * m1];
     if !nonzero.is_empty() {
-        let w11: Vec<i64> = (0..m1)
+        let w11: Vec<T> = (0..m1)
             .flat_map(|c| w1[c * n + i..c * n + j].iter().copied())
             .collect();
-        let xs: Vec<i64> = nonzero
+        let xs: Vec<T> = nonzero
             .iter()
             .flat_map(|&b| xt[b * m1..(b + 1) * m1].iter().copied())
             .collect();
-        intmul::mul(&xs, &w11, nonzero.len(), m1, m1, &mut out)?;
+        T::mul(&xs, &w11, nonzero.len(), m1, m1, &mut out)?;
     }
     let mut slot = vec![usize::MAX; m2];
     for (q, &b) in nonzero.iter().enumerate() {
@@ -370,7 +442,7 @@ fn combine(
         .zip(slot.par_iter())
         .for_each(|(col, &q)| {
             if q == usize::MAX {
-                col[i..j].fill(0);
+                col[i..j].fill(T::default());
             } else {
                 col[i..j].copy_from_slice(&out[q * m1..(q + 1) * m1]);
             }
@@ -702,6 +774,51 @@ mod tests {
                 assert_eq!(r[(i, i)], r0[(i, i)]);
             }
         }
+    }
+
+    /// With a 128-bit transformation, Seysen's reduction computes the same transformation and
+    /// R-factor as with a 64-bit one, and it takes coefficients beyond 2^62, which fail with a
+    /// 64-bit one.
+    #[test]
+    fn seysen_reduction_with_a_wide_transformation() {
+        for (n, seed) in [(9, 6), (64, 7), (100, 8)] {
+            let r0 = random_r(n, seed);
+            let rg = reduction_ranges(n);
+            let (mut r1, mut r2) = (r0.clone(), r0.clone());
+            let mut w1 = vec![0i64; n * n];
+            let mut w2 = vec![0i128; n * n];
+            for i in 0..n {
+                w1[i * n + i] = 1;
+                w2[i * n + i] = 1;
+            }
+            seysen(r1.as_mut(), &mut w1, n, &rg, Par::Seq, WIDE).unwrap();
+            seysen(r2.as_mut(), &mut w2, n, &rg, Par::Seq, WIDER).unwrap();
+            assert!(w1.iter().zip(&w2).all(|(&a, &b)| a as i128 == b), "n = {n}");
+            assert_eq!(r1, r2, "n = {n}");
+        }
+        // Basis vectors up to 2^70 along the first Gram-Schmidt vector, of length 1.
+        let n = 4;
+        let mut r0 = Mat::<f64>::identity(n, n);
+        r0[(0, 1)] = 2f64.powi(70);
+        r0[(0, 2)] = -3.0 * 2f64.powi(68);
+        r0[(0, 3)] = 2f64.powi(66) + 4.0;
+        r0[(1, 3)] = 3.0;
+        let rg = reduction_ranges(n);
+        let mut w1 = vec![0i64; n * n];
+        let mut w2 = vec![0i128; n * n];
+        for i in 0..n {
+            w1[i * n + i] = 1;
+            w2[i * n + i] = 1;
+        }
+        let mut r = r0.clone();
+        assert!(matches!(
+            seysen(r.as_mut(), &mut w1, n, &rg, Par::Seq, WIDE),
+            Err(Error::Precision(_))
+        ));
+        let mut r = r0.clone();
+        seysen(r.as_mut(), &mut w2, n, &rg, Par::Seq, WIDER).unwrap();
+        assert!(max_mu(r.as_ref()) <= 0.5, "{}", max_mu(r.as_ref()));
+        assert_eq!(w2[n], -(1i128 << 70));
     }
 
     #[test]

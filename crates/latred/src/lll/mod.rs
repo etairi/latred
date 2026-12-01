@@ -530,6 +530,9 @@ struct Driver<'p, I: Int> {
     r: Mat<f64>,
     /// The global transformation, column-major n × n, upper unitriangular.
     w: Vec<i64>,
+    /// The same in 128-bit integers, for the global steps of a 128-bit reduction whose
+    /// coefficients exceed $`2^{62}`$ (see [`Driver::global_step_wide`]). Empty until one occurs.
+    w_wide: Vec<i128>,
     /// The reduction ranges of the global step's order, and that order.
     block_ranges: (usize, global::Ranges),
     qr: qr::Qr,
@@ -619,6 +622,7 @@ impl<'p, I: Int> Driver<'p, I> {
                 w.resize(n * n + n, 0);
                 w
             },
+            w_wide: Vec::new(),
             block_ranges: (n, global::reduction_ranges(n)),
             qr: qr::Qr::new(n, d, par),
             segments: Vec::new(),
@@ -836,21 +840,7 @@ impl<'p, I: Int> Driver<'p, I> {
             if self.local_step(offset, ell)? {
                 self.update_r_after_local(offset, ell)?;
             }
-            match self.global_step() {
-                // In a 128-bit reduction the double R-factor can be too inaccurate for the global
-                // step, whose coefficients then leave its range: once more on a double-double one
-                // of the current basis, which the failed step left unchanged, and the next
-                // iteration starts with one too.
-                Err(Error::Precision(_)) if I::BITS > 64 => {
-                    let (n, d, h) = (self.n, self.d, self.head);
-                    let t = Instant::now();
-                    qr::r_factor_dd(&self.basis, n, d, h, &mut self.r)?;
-                    self.timings.qr += t.elapsed();
-                    self.global_step()?;
-                    self.precise = true;
-                }
-                res => res?,
-            }
+            self.global_step()?;
             fresh_r = false;
             let profile = profile_from_diagonal((0..n).map(|i| self.r[(i, i)]));
             on_iteration(&Iteration {
@@ -984,12 +974,47 @@ impl<'p, I: Int> Driver<'p, I> {
     /// the head among themselves, and then reduces them against the head, coordinate by
     /// coordinate (see [`reduce_head`](Self::reduce_head)). Neither changes the Gram–Schmidt
     /// vectors after the head, since those are orthogonal to the head's.
+    ///
+    /// In a 128-bit reduction the double R-factor can be too inaccurate for the global step, so
+    /// that its coefficients leave their range: then once more on a double-double R-factor of the
+    /// current basis, which the failed step left unchanged, and the next iteration starts with
+    /// one too. Where the coefficients still leave the range of a 64-bit transformation, the step
+    /// is Seysen's with a 128-bit one ([`global_step_wide`](Self::global_step_wide)).
     fn global_step(&mut self) -> Result<()> {
         self.global_step_with(self.p.global_step)
     }
 
-    /// The global step with the reduction `kind`, which the final check sets to Seysen's.
+    /// The global step with the reduction `kind`, which the final check sets to Seysen's, as
+    /// described for [`global_step`](Self::global_step).
     fn global_step_with(&mut self, kind: GlobalStep) -> Result<()> {
+        let first = match self.global_transformation(kind) {
+            Ok(()) => return self.apply_global(false),
+            Err(e @ (Error::Precision(_) | Error::Overflow(_))) if I::BITS > 64 => e,
+            Err(e) => return Err(e),
+        };
+        self.r_factor_dd()?;
+        self.precise = true;
+        match self.global_transformation(kind) {
+            Ok(()) => self.apply_global(false),
+            Err(again @ (Error::Precision(_) | Error::Overflow(_))) => {
+                self.r_factor_dd()?;
+                // Where the 128-bit transformation fails too, the error is the one that the step
+                // returned before it existed, which the attempts of the callers expect: an
+                // overflow of the 64-bit transformation at once, and otherwise the error on the
+                // double-double R-factor. Lifting, for one, takes an overflow as the need for
+                // 128-bit integers and a lack of precision as that for steps at full scale.
+                self.global_step_wide().map_err(|_| match first {
+                    Error::Overflow(_) => first,
+                    _ => again,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Computes the transformation of the global step `kind` into `w`, and the R-factor after
+    /// it. Fails without changing the basis, though the R-factor may be partly updated.
+    fn global_transformation(&mut self, kind: GlobalStep) -> Result<()> {
         let (n, h) = (self.n, self.head);
         if self.block_ranges.0 != n - h {
             self.block_ranges = (n - h, global::reduction_ranges(n - h));
@@ -1011,11 +1036,65 @@ impl<'p, I: Int> Driver<'p, I> {
             GlobalStep::SizeReduction => {
                 global::size_reduce(block, wb, n, &block_ranges.1, *par, bound)
             }
-        })?;
+        })
+    }
+
+    /// Applies the transformation of the global step, from `w_wide` if `wide` and from `w`
+    /// otherwise, to the basis and to $`\mathbf{U}`$, then reduces the vectors after the head
+    /// against it.
+    fn apply_global(&mut self, wide: bool) -> Result<()> {
+        let (n, h) = (self.n, self.head);
         let t = Instant::now();
-        let res = self.apply_w(h, n).and_then(|()| self.reduce_head());
+        let res = if wide {
+            self.apply_w_wide(h, n)
+        } else {
+            self.apply_w(h, n)
+        }
+        .and_then(|()| self.reduce_head());
         self.timings.global_update += t.elapsed();
         res
+    }
+
+    /// A double-double R-factor of the current basis, see [`qr::r_factor_dd`].
+    fn r_factor_dd(&mut self) -> Result<()> {
+        let (n, d, h) = (self.n, self.d, self.head);
+        let t = Instant::now();
+        let res = qr::r_factor_dd(&self.basis, n, d, h, &mut self.r);
+        self.timings.qr += t.elapsed();
+        res
+    }
+
+    /// Seysen's reduction with a 128-bit transformation, with coefficients up to
+    /// [`global::WIDER`], for a global step of a 128-bit reduction whose coefficients exceed
+    /// $`2^{62}`$ even on a double-double R-factor. On NTRU-like bases of dimension 512 with
+    /// 62-bit moduli they reached $`2^{62.7}`$ to $`2^{66.4}`$: their reduction moves the short
+    /// vectors of the lattice to the front, where the Gram–Schmidt norms are about 1, while later
+    /// vectors still have entries of 62 bits and more. The transformation is applied exactly in
+    /// 128-bit arithmetic ([`apply_rows_wide`]), which is slower than the 64-bit products, but
+    /// such steps are rare.
+    fn global_step_wide(&mut self) -> Result<()> {
+        let (n, h) = (self.n, self.head);
+        if self.w_wide.is_empty() {
+            self.w_wide = identity(n, 1i128);
+            self.w_wide.resize(n * n + n, 0);
+        }
+        if self.block_ranges.0 != n - h {
+            self.block_ranges = (n - h, global::reduction_ranges(n - h));
+        }
+        let Driver {
+            r,
+            w_wide,
+            block_ranges,
+            par,
+            timings,
+            ..
+        } = self;
+        let block = r.as_mut().submatrix_mut(h, h, n - h, n - h);
+        let wb = &mut w_wide[h * n + h..];
+        timed(&mut timings.global, || {
+            global::seysen(block, wb, n, &block_ranges.1, *par, global::WIDER)
+        })?;
+        self.apply_global(true)
     }
 
     /// Reduces the vectors after the head against it: their coordinate $`i`$ modulo $`c_i`$,
@@ -1067,6 +1146,33 @@ impl<'p, I: Int> Driver<'p, I> {
             for (i, &ci) in c.iter().enumerate() {
                 let x = self.basis[j * d + i].to_f64();
                 self.r[(i, j)] = if ci < 0 { -x } else { x };
+            }
+        }
+        Ok(())
+    }
+
+    /// [`apply_w`](Self::apply_w) for the 128-bit transformation `w_wide`, see
+    /// [`apply_rows_wide`]. Leaves the basis and $`\mathbf{U}`$ unchanged when it fails.
+    fn apply_w_wide(&mut self, lo: usize, m: usize) -> Result<()> {
+        let (n, d) = (self.n, self.d);
+        let w = &self.w_wide;
+        let changed: Vec<usize> = (lo + 1..m)
+            .filter(|&c| w[c * n + lo..c * n + c].iter().any(|&x| x != 0))
+            .collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        // The new rows of both, before either is written.
+        let basis = apply_rows_wide(w, &changed, &self.basis, n, lo, d)?;
+        let transform = if self.p.transform {
+            Some(apply_rows_wide(w, &changed, &self.transform, n, lo, n)?)
+        } else {
+            None
+        };
+        for (q, &c) in changed.iter().enumerate() {
+            self.basis[c * d..(c + 1) * d].copy_from_slice(&basis[q * d..(q + 1) * d]);
+            if let Some(t) = &transform {
+                self.transform[c * n..(c + 1) * n].copy_from_slice(&t[q * n..(q + 1) * n]);
             }
         }
         Ok(())
@@ -1335,6 +1441,74 @@ fn apply_rows<I: Int>(
     Ok(())
 }
 
+/// The rows `changed` of $`\mathbf{W}^T`$ `m` (n × cols), where `w` holds the 128-bit
+/// $`\mathbf{W}`$ column by column, `n` entries apart, and its block from row and column `lo` on
+/// is the one that applies: new row c is row c plus $`\sum_k W_{kc}`$ times row k, for k from
+/// `lo` to c. Returned row after row, in the order of `changed`.
+///
+/// Each entry is summed modulo $`2^{128}`$, which is exact for any order of the terms, and also in
+/// doubles, with a bound on the rounding errors of that sum. Where the bound proves the entry
+/// below $`2^{126}`$ in absolute value, the sum modulo $`2^{128}`$ is the entry, even when partial
+/// sums exceed 128 bits. Otherwise the product fails with [`Error::Overflow`].
+fn apply_rows_wide<I: Int>(
+    w: &[i128],
+    changed: &[usize],
+    m: &[I],
+    n: usize,
+    lo: usize,
+    cols: usize,
+) -> Result<Vec<I>> {
+    const LIMIT: f64 = 85_070_591_730_234_615_865_843_651_857_942_052_864.0; // 2^126
+    let rows: Vec<Vec<I>> = changed
+        .par_iter()
+        .map(|&c| {
+            let row = &m[c * cols..(c + 1) * cols];
+            let mut exact: Vec<i128> = row.iter().map(|x| x.to_i128()).collect();
+            let mut approx: Vec<f64> = row.iter().map(|x| x.to_f64()).collect();
+            let mut size: Vec<f64> = approx.iter().map(|x| x.abs()).collect();
+            let mut terms = 1usize;
+            for k in lo..c {
+                let x = w[c * n + k];
+                if x == 0 {
+                    continue;
+                }
+                terms += 1;
+                let xf = x as f64;
+                for (((e, a), s), y) in exact
+                    .iter_mut()
+                    .zip(&mut approx)
+                    .zip(&mut size)
+                    .zip(&m[k * cols..(k + 1) * cols])
+                {
+                    let yi = y.to_i128();
+                    *e = e.wrapping_add(x.wrapping_mul(yi));
+                    let p = xf * yi as f64;
+                    *a += p;
+                    *s += p.abs();
+                }
+            }
+            // Each term carries the rounding of its two factors and of their product, and the
+            // sum that of each addition: below 2 (terms + 3) eps times the sum of the absolute
+            // values, with room to spare.
+            let tolerance = 2.0 * (terms + 3) as f64 * f64::EPSILON;
+            exact
+                .iter()
+                .zip(&approx)
+                .zip(&size)
+                .map(|((&e, &a), &s)| {
+                    if a.abs() + tolerance * s + 1.0 < LIMIT {
+                        I::try_from_i128(e)
+                    } else {
+                        None
+                    }
+                    .ok_or_else(|| I::overflow("an entry of an integer matrix product"))
+                })
+                .collect()
+        })
+        .collect::<Result<_>>()?;
+    Ok(rows.concat())
+}
+
 /// The head of a basis (row-major n × d): the longest run of first rows that each have a single
 /// nonzero entry, in distinct columns, and the permutation of the coordinates that puts those
 /// columns first, in order, followed by the others. Their Gram–Schmidt vectors are coordinate
@@ -1377,5 +1551,114 @@ fn kernel_error(e: KernelError, a: usize, b: usize) -> Error {
             "the reduction of segment [{a}, {b}) did not terminate"
         )),
         KernelError::Capped => unreachable!("the kernels end the reduction at the cap"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows of the product, from 128-bit integers checked at every step.
+    fn rows_checked(w: &[i128], changed: &[usize], m: &[i128], n: usize, lo: usize) -> Vec<i128> {
+        let cols = m.len() / n;
+        let mut out = Vec::new();
+        for &c in changed {
+            for col in 0..cols {
+                let mut v = m[c * cols + col];
+                for k in lo..c {
+                    v = v
+                        .checked_add(w[c * n + k].checked_mul(m[k * cols + col]).unwrap())
+                        .unwrap();
+                }
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn wide_rows_are_exact() {
+        let (n, cols) = (6, 3);
+        let mut w = identity(n, 1i128);
+        // Column c of W holds the coefficients of new vector c.
+        w[2 * n] = 1 << 80;
+        w[2 * n + 1] = -(1 << 70) + 5;
+        w[4 * n + 1] = 7;
+        w[4 * n + 3] = -(1 << 90);
+        w[5 * n + 2] = 3;
+        let m: Vec<i128> = (0..n * cols)
+            .map(|i| ((i as i128 * 7919) % 2003 - 1001) << (i % 3 * 10))
+            .collect();
+        let changed = [2, 4, 5];
+        let got = apply_rows_wide(&w, &changed, &m, n, 0, cols).unwrap();
+        assert_eq!(got, rows_checked(&w, &changed, &m, n, 0));
+        // Partial sums of 2^135 that cancel: 2^95 b_0 - 2^95 b_1 with b_0 = b_1 + e_0.
+        let mut m2 = vec![0i128; n * cols];
+        m2[0] = (1 << 40) + 1;
+        m2[cols] = 1 << 40;
+        let mut w2 = identity(n, 1i128);
+        w2[2 * n] = 1 << 95;
+        w2[2 * n + 1] = -(1 << 95);
+        let got = apply_rows_wide(&w2, &[2], &m2, n, 0, cols).unwrap();
+        assert_eq!(got[0], 1 << 95);
+        // An entry beyond 2^126 fails, and so does one that does not fit in 64 bits for a 64-bit
+        // basis.
+        let mut w3 = identity(n, 1i128);
+        w3[2 * n] = 1 << 100;
+        let mut m3 = vec![0i128; n * cols];
+        m3[0] = 1 << 27;
+        assert!(apply_rows_wide(&w3, &[2], &m3, n, 0, cols).is_err());
+        let m4 = vec![1i64; n * cols];
+        assert!(apply_rows_wide(&w3, &[2], &m4, n, 0, cols).is_err());
+    }
+
+    /// A 128-bit reduction whose global step needs a coefficient beyond 2^62 takes it with a
+    /// 128-bit transformation: the later vectors are about 2^66 to 2^70 times b_0 plus short
+    /// vectors orthogonal to it.
+    #[test]
+    fn wide_global_step() {
+        let n = 4;
+        let big = (1i128 << 70) + 3;
+        #[rustfmt::skip]
+        let entries: Vec<i128> = vec![
+            1, 0, 0, 0,
+            big, 1, 0, 0,
+            -3 * big, 5, 1, 0,
+            (1 << 66) + 5, 3, 2, 1,
+        ];
+        let p = Params {
+            segment: 64,
+            ..Default::default()
+        };
+        let mut drv = Driver::<i128>::from_entries(entries.clone(), n, n, &p, false);
+        drv.qr_step().unwrap();
+        drv.global_step().unwrap();
+        assert!(
+            !drv.w_wide.is_empty(),
+            "the step took the 64-bit transformation"
+        );
+        let longest = drv.basis.iter().map(|x| x.unsigned_abs()).max().unwrap();
+        assert!(longest < 1 << 20, "{:?}", drv.basis);
+        // Determinant 1 as before (Bareiss' fraction-free elimination), so the transformation
+        // was unimodular, and the lattice is the same, since W is integral.
+        let mut a = drv.basis.clone();
+        let (mut prev, mut sign) = (1i128, 1i128);
+        for k in 0..n - 1 {
+            if a[k * n + k] == 0 {
+                let r = (k + 1..n).find(|&r| a[r * n + k] != 0).unwrap();
+                for c in 0..n {
+                    a.swap(k * n + c, r * n + c);
+                }
+                sign = -sign;
+            }
+            for i in k + 1..n {
+                for j in k + 1..n {
+                    a[i * n + j] =
+                        (a[i * n + j] * a[k * n + k] - a[i * n + k] * a[k * n + j]) / prev;
+                }
+            }
+            prev = a[k * n + k];
+        }
+        assert_eq!((sign * a[n * n - 1]).abs(), 1, "{:?}", drv.basis);
     }
 }
