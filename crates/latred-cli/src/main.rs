@@ -336,6 +336,7 @@ fn run_lll(a: LllArgs) -> Result<(), String> {
                 "linalg_threads": a.linalg_threads,
                 "reversed": red.reversed,
                 "segment": red.segment,
+                "wide": red.wide,
                 "t_qr": s(t.qr),
                 "t_lll": s(t.local + t.local_update),
                 "t_local": s(t.local),

@@ -63,6 +63,34 @@ fn reduces_qary_lattices_in_both_orders() {
     }
 }
 
+/// Moduli whose rows have norms far beyond their Gram–Schmidt norms. The first QR decomposition
+/// factors only the coordinates after the q-vectors, which it extracts exactly, so it is exact
+/// here; 0.2.0 measured its rounding errors against the whole rows and rejected these bases.
+#[test]
+fn large_moduli_at_the_first_decomposition() {
+    for (n, bits) in [(16, 50), (32, 48), (64, 44)] {
+        let b = qary(n, n / 2, (1i64 << bits) - 1, 1).unwrap();
+        let red = reduce_checked(&b, &params());
+        assert!(red.reversed, "n = {n}");
+    }
+}
+
+/// Moduli whose reductions overflow 64-bit integers: they are repeated with 128-bit ones, whose
+/// segments stop at the cap on their transformations and continue in the next iteration. Release
+/// builds only: their double-double decompositions are slow without optimizations.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+fn wide_reductions_after_an_overflow() {
+    for (n, bits) in [(16, 60), (128, 42), (128, 50)] {
+        let b = qary(n, n / 2, (1i64 << bits) - 1, 0).unwrap();
+        let red = reduce_checked(&b, &params());
+        assert!(red.wide, "n = {n}, {bits} bits");
+    }
+    // In range, the 64-bit reduction suffices.
+    let b = qary(64, 32, (1i64 << 30) - 1, 0).unwrap();
+    assert!(!reduce_checked(&b, &params()).wide);
+}
+
 #[test]
 fn small_segments_and_odd_sizes() {
     for (n, segment) in [(40, 2), (40, 3), (41, 8), (63, 16), (70, 64), (30, 100)] {

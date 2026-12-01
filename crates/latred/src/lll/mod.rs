@@ -85,7 +85,7 @@ use std::time::{Duration, Instant};
 use faer::{Mat, Par};
 use rayon::prelude::*;
 
-use crate::intmul::Shape;
+use crate::intmul::{Int, Shape};
 use crate::rng::Rng;
 use crate::stats::{log_potential, profile_from_diagonal};
 use crate::verify::modp::{random_prime, rank_mod};
@@ -116,7 +116,19 @@ const ETA: f64 = 0.51;
 /// The largest relative rounding error, as [`qr::error_bound`] bounds it, of the R-factor that
 /// the final check decides on before it is computed in double-double instead, $`2^{-20}`$.
 const FINAL_TOLERANCE: f64 = 9.5367431640625e-7;
-/// Consecutive iterations without a decrease of the potential after which [`reduce`] fails.
+
+/// The bound on the rounding errors of a double R-factor beyond which the careful attempt of a
+/// 128-bit reduction computes it in double-double, $`2^{-10}`$, see [`Driver::careful`].
+const CAREFUL_TOLERANCE: f64 = 0.0009765625;
+
+/// The cap on the segments' transformations in 128-bit reductions, $`2^{30}`$, see
+/// [`Segment::cap`]. A segment's transformation times the long vectors of the basis gives the
+/// global step coefficients up to about the cap times the old ones. With $`2^{50}`$, q-ary bases
+/// with 50-bit moduli at n = 128 needed coefficients beyond $`2^{62}`$; with $`2^{30}`$ they are
+/// reduced in 66 iterations, and with $`2^{20}`$ in 117.
+const WIDE_CAP: f64 = 1_073_741_824.0;
+/// Consecutive iterations without a decrease of the potential, nor of the largest bit length of
+/// the entries in 128-bit reductions, after which [`reduce`] fails.
 const MAX_STALLED: usize = 4;
 /// The primes that tell a dependent basis from one beyond double precision: rank deficient
 /// modulo all of them, an independent basis has a maximal minor divisible by all of them.
@@ -258,6 +270,9 @@ pub struct Reduction {
     pub reversed: bool,
     /// The segment size that the reduction used, see [`Params::segment`].
     pub segment: usize,
+    /// Whether the reduction ran with 128-bit integers because 64-bit ones overflowed. The input
+    /// and the output fit in 64 bits either way.
+    pub wide: bool,
     /// Where the time went.
     pub timings: Timings,
 }
@@ -265,15 +280,17 @@ pub struct Reduction {
 /// LLL-reduces the basis whose rows are `b`, see the [module documentation](self).
 ///
 /// Fails with [`Error::NotFullRank`] when the rows are linearly dependent, [`Error::Overflow`]
-/// when an integer does not fit in 64 bits, and [`Error::Precision`] when double precision does
-/// not suffice.
+/// when an entry of the output does not fit in 64 bits or an integer of the reduction does not
+/// fit in 128 bits, and [`Error::Precision`] when double precision does not suffice. A reduction
+/// whose 64-bit integers overflow is repeated with 128-bit ones, see [`Reduction::wide`].
 pub fn reduce(b: &IntMatrix, params: &Params) -> Result<Reduction> {
     reduce_with(b, params, |_| {})
 }
 
 /// [`reduce`], calling `on_iteration` after every iteration. When the reduction is repeated with
-/// smaller segments (see [`Params::segment`]), the iterations of the first attempt are reported
-/// too, and the numbering starts again at 1.
+/// smaller segments (see [`Params::segment`]) or with 128-bit integers (see
+/// [`Reduction::wide`]), the iterations of the earlier attempts are reported too, and the
+/// numbering starts again at 1.
 pub fn reduce_with<F>(b: &IntMatrix, params: &Params, mut on_iteration: F) -> Result<Reduction>
 where
     F: FnMut(&Iteration<'_>) + Send,
@@ -327,17 +344,31 @@ fn reduce_ordered(
         l => l,
     };
     let start = Instant::now();
-    let mut red = match Driver::new(input, &inner).run(on_iteration) {
-        Err(Error::Precision(_)) if params.segment == 0 && inner.segment != SMALL_SEGMENT => {
-            // The larger segments ran out of precision: again with the segments of [DPS25]. The
-            // total time includes the first attempt.
-            inner.segment = SMALL_SEGMENT;
-            let mut red = Driver::new(input, &inner).run(on_iteration)?;
-            red.timings.total = start.elapsed();
-            red
+    let (mut wide, mut careful, mut attempts) = (false, false, 0);
+    let mut red = loop {
+        attempts += 1;
+        let res = if wide {
+            Driver::<i128>::new(input, &inner, careful).run(on_iteration)
+        } else {
+            Driver::<i64>::new(input, &inner, false).run(on_iteration)
+        };
+        match res {
+            // A 64-bit integer overflowed: again with 128-bit ones.
+            Err(Error::Overflow(_)) if !wide => wide = true,
+            // A 128-bit reduction ran out of precision: again with double-double R-factors
+            // wherever the double ones may be inaccurate, see `Driver::careful`.
+            Err(Error::Precision(_)) if wide && !careful => careful = true,
+            // The larger segments ran out of precision: again with the segments of [DPS25].
+            Err(Error::Precision(_)) if params.segment == 0 && inner.segment != SMALL_SEGMENT => {
+                inner.segment = SMALL_SEGMENT;
+            }
+            res => break res?,
         }
-        res => res?,
     };
+    if attempts > 1 {
+        // The total time includes the earlier attempts.
+        red.timings.total = start.elapsed();
+    }
     red.reversed = reverse;
     if let Some(s) = &qary {
         let t = Instant::now();
@@ -368,17 +399,18 @@ fn check_params(p: &Params) -> Result<()> {
     Ok(())
 }
 
-/// The state of one reduction.
-struct Driver<'p> {
+/// The state of one reduction, with the basis and $`\mathbf{U}`$ in the integers `I` (64 or 128
+/// bits).
+struct Driver<'p, I: Int> {
     p: &'p Params,
     n: usize,
     d: usize,
     /// Row-major n × d.
-    basis: Vec<i64>,
+    basis: Vec<I>,
     /// Row-major n × n.
-    transform: Vec<i64>,
-    scratch_basis: Vec<i64>,
-    scratch_transform: Vec<i64>,
+    transform: Vec<I>,
+    scratch_basis: Vec<I>,
+    scratch_transform: Vec<I>,
     /// The R-factor, column-major n × n.
     r: Mat<f64>,
     /// The global transformation, column-major n × n, upper unitriangular.
@@ -396,6 +428,16 @@ struct Driver<'p> {
     /// The permutation of the coordinates that made them so: coordinate `perm[c]` of the input
     /// is coordinate `c` of `basis`. Empty when the head is empty.
     perm: Vec<usize>,
+    /// Whether the next QR decomposition of a 128-bit reduction is in double-double, after an
+    /// iteration without progress.
+    precise: bool,
+    /// Whether every QR decomposition of a 128-bit reduction whose rounding errors may exceed
+    /// $`2^{-10}`$ (see [`qr::error_bound`]) is in double-double, in the attempt after one that
+    /// ran out of precision. That bound is pessimistic: on q-ary bases of dimension 512 with
+    /// 46-bit moduli its median over the iterations was $`2^{12}`$, and double precision
+    /// succeeded there four times faster. Where it did not, as with 58-bit moduli, the vectors
+    /// grew until the coefficients of the global step left their range.
+    careful: bool,
 }
 
 /// Runs `f` and adds its time to `slot`.
@@ -406,16 +448,16 @@ fn timed<T>(slot: &mut Duration, f: impl FnOnce() -> T) -> T {
     out
 }
 
-fn identity(n: usize) -> Vec<i64> {
-    let mut m = vec![0; n * n];
+fn identity<T: Copy + Default>(n: usize, one: T) -> Vec<T> {
+    let mut m = vec![T::default(); n * n];
     for i in 0..n {
-        m[i * n + i] = 1;
+        m[i * n + i] = one;
     }
     m
 }
 
-impl<'p> Driver<'p> {
-    fn new(b: &IntMatrix, p: &'p Params) -> Self {
+impl<'p, I: Int> Driver<'p, I> {
+    fn new(b: &IntMatrix, p: &'p Params, careful: bool) -> Self {
         let (n, d) = (b.nrows(), b.ncols());
         let all = rayon::current_num_threads();
         let par = match p.linalg_threads {
@@ -426,11 +468,15 @@ impl<'p> Driver<'p> {
             p,
             n,
             d,
-            basis: b.as_slice().to_vec(),
-            transform: if p.transform { identity(n) } else { Vec::new() },
-            scratch_basis: vec![0; n * d],
+            basis: b.as_slice().iter().map(|&x| I::from_i64(x)).collect(),
+            transform: if p.transform {
+                identity(n, I::from_i64(1))
+            } else {
+                Vec::new()
+            },
+            scratch_basis: vec![I::default(); n * d],
             scratch_transform: if p.transform {
-                vec![0; n * n]
+                vec![I::default(); n * n]
             } else {
                 Vec::new()
             },
@@ -438,7 +484,7 @@ impl<'p> Driver<'p> {
             // n more entries, so that the view of the block from (h, h) on, w[h n + h..], has room
             // for its n - h columns of n entries each.
             w: {
-                let mut w = identity(n);
+                let mut w = identity(n, 1i64);
                 w.resize(n * n + n, 0);
                 w
             },
@@ -450,6 +496,8 @@ impl<'p> Driver<'p> {
             start: Instant::now(),
             head: 0,
             perm: Vec::new(),
+            precise: false,
+            careful,
         }
         .with_head()
     }
@@ -462,7 +510,7 @@ impl<'p> Driver<'p> {
             return self;
         }
         let d = self.d;
-        let mut row = vec![0i64; d];
+        let mut row = vec![I::default(); d];
         for b in self.basis.chunks_mut(d) {
             for (c, &from) in perm.iter().enumerate() {
                 row[c] = b[from];
@@ -480,18 +528,20 @@ impl<'p> Driver<'p> {
             self.qr_step()?;
             self.check_rank()?;
             let iterations = self.iterate(on_iteration)?;
-            return Ok(self.finish(iterations));
+            return self.finish(iterations);
         }
-        if n == 1 && self.basis.iter().all(|&x| x == 0) {
+        if n == 1 && self.basis.iter().all(|&x| x == I::default()) {
             return Err(Error::NotFullRank);
         }
-        Ok(self.finish(0))
+        self.finish(0)
     }
 
-    fn finish(mut self, iterations: usize) -> Reduction {
+    /// Undoes the permutation of the coordinates and returns the result in 64-bit integers, or
+    /// an overflow error when an entry does not fit.
+    fn finish(mut self, iterations: usize) -> Result<Reduction> {
         if !self.perm.is_empty() {
             let d = self.d;
-            let mut row = vec![0i64; d];
+            let mut row = vec![I::default(); d];
             for b in self.basis.chunks_mut(d) {
                 for (c, &to) in self.perm.iter().enumerate() {
                     row[to] = b[c];
@@ -500,18 +550,47 @@ impl<'p> Driver<'p> {
             }
         }
         self.timings.total = self.start.elapsed();
-        Reduction {
-            basis: IntMatrix::from_vec(self.n, self.d, self.basis).expect("n x d entries"),
-            transform: if self.p.transform {
-                IntMatrix::from_vec(self.n, self.n, self.transform).expect("n x n entries")
-            } else {
-                IntMatrix::zeros(0, 0)
-            },
+        let narrow = |v: Vec<I>, what: &str| -> Result<Vec<i64>> {
+            v.into_iter()
+                .map(|x| i64::try_from(x.to_i128()).map_err(|_| intmul::overflow(what)))
+                .collect()
+        };
+        let (n, d) = (self.n, self.d);
+        let basis = narrow(self.basis, "an entry of the reduced basis")?;
+        let transform = if self.p.transform {
+            let u = narrow(self.transform, "an entry of the transformation")?;
+            IntMatrix::from_vec(n, n, u).expect("n x n entries")
+        } else {
+            IntMatrix::zeros(0, 0)
+        };
+        Ok(Reduction {
+            basis: IntMatrix::from_vec(n, d, basis).expect("n x d entries"),
+            transform,
             iterations,
             threads: rayon::current_num_threads(),
             reversed: false,
             segment: self.p.segment,
+            wide: I::BITS > 64,
             timings: self.timings,
+        })
+    }
+
+    /// The bound on the rounding coefficients of the global step, see [`global::WIDE`].
+    fn coefficient_bound() -> f64 {
+        if I::BITS > 64 {
+            global::WIDE
+        } else {
+            global::EXACT
+        }
+    }
+
+    /// The cap on the entries of the segments' transformations, see [`Segment::cap`]: none for
+    /// 64-bit integers, [`WIDE_CAP`] for 128-bit ones.
+    fn transformation_cap() -> f64 {
+        if I::BITS > 64 {
+            WIDE_CAP
+        } else {
+            f64::INFINITY
         }
     }
 
@@ -522,22 +601,54 @@ impl<'p> Driver<'p> {
             r,
             timings,
             head,
+            n,
+            d,
+            precise,
+            careful,
             ..
         } = self;
-        timed(&mut timings.qr, || qr.r_factor_skip(basis, *head, r))
+        timed(&mut timings.qr, || {
+            qr.r_factor_skip(basis, *head, r)?;
+            // 128-bit reductions meet vectors far longer than their Gram-Schmidt norms, whose
+            // decomposition in double precision can have few correct digits. After an iteration
+            // without progress, and in the careful attempt wherever the error bound allows it,
+            // their local steps decide on a double-double one.
+            if I::BITS > 64
+                && (*precise
+                    || (*careful && qr::error_bound(basis, *n, *d, *head, r) > CAREFUL_TOLERANCE))
+            {
+                qr::r_factor_dd(basis, *n, *d, *head, r)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The largest bit length of the entries of the basis, a measure of the progress of 128-bit
+    /// reductions, whose iterations can shorten the vectors without changing the potential.
+    fn entry_bits(&self) -> u32 {
+        self.basis
+            .iter()
+            .map(|x| 128 - x.to_i128().unsigned_abs().leading_zeros())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Rejects bases with a Gram–Schmidt norm within rounding errors of zero, with the criterion
     /// of [`gso::r_factor`](crate::gso::r_factor). Such a basis is linearly dependent, or
     /// independent but beyond double precision: its rank modulo random primes tells which, as a
     /// full rank modulo one prime proves independence.
+    ///
+    /// The head is extracted exactly, and the decomposition factors only the coordinates after it,
+    /// so the rounding errors of a row are measured against the norm of those coordinates. For a
+    /// q-ary basis with its q-vectors first, that is the norm of a coordinate vector, whereas the
+    /// whole row has norm about $`q\sqrt{n/6}`$.
     fn check_rank(&self) -> Result<()> {
-        let (n, d) = (self.n, self.d);
-        let degenerate = (0..n).any(|i| {
-            let row = &self.basis[i * d..(i + 1) * d];
+        let (n, d, h) = (self.n, self.d, self.head);
+        let degenerate = (h..n).any(|i| {
+            let row = &self.basis[i * d + h..(i + 1) * d];
             let norm = row
                 .iter()
-                .map(|&x| (x as f64) * (x as f64))
+                .map(|&x| x.to_f64() * x.to_f64())
                 .sum::<f64>()
                 .sqrt();
             self.r[(i, i)] <= 16.0 * n as f64 * f64::EPSILON * norm
@@ -545,7 +656,14 @@ impl<'p> Driver<'p> {
         if !degenerate {
             return Ok(());
         }
-        let b = IntMatrix::from_vec(n, d, self.basis.clone()).expect("n x d entries");
+        // The check runs on the input, whose entries fit in 64 bits.
+        let entries = self
+            .basis
+            .iter()
+            .map(|x| i64::try_from(x.to_i128()))
+            .collect::<std::result::Result<Vec<i64>, _>>()
+            .map_err(|_| intmul::overflow("an entry of the basis"))?;
+        let b = IntMatrix::from_vec(n, d, entries).expect("n x d entries");
         let mut rng = Rng::new(RANK_SEED);
         for _ in 0..RANK_PRIMES {
             if rank_mod(&b, random_prime(&mut rng)) == n {
@@ -565,7 +683,7 @@ impl<'p> Driver<'p> {
         let n = self.n;
         let ell = self.p.segment.min(n);
         let (mut offset, mut fresh_r) = (0, true);
-        let (mut potential, mut stalled) = (f64::INFINITY, 0);
+        let (mut potential, mut stalled, mut max_bits) = (f64::INFINITY, 0, u32::MAX);
         for index in 1..=self.p.max_iterations {
             if !fresh_r {
                 self.qr_step()?;
@@ -574,7 +692,21 @@ impl<'p> Driver<'p> {
             if self.local_step(offset, ell)? {
                 self.update_r_after_local(offset, ell)?;
             }
-            self.global_step()?;
+            match self.global_step() {
+                // In a 128-bit reduction the double R-factor can be too inaccurate for the global
+                // step, whose coefficients then leave its range: once more on a double-double one
+                // of the current basis, which the failed step left unchanged, and the next
+                // iteration starts with one too.
+                Err(Error::Precision(_)) if I::BITS > 64 => {
+                    let (n, d, h) = (self.n, self.d, self.head);
+                    let t = Instant::now();
+                    qr::r_factor_dd(&self.basis, n, d, h, &mut self.r)?;
+                    self.timings.qr += t.elapsed();
+                    self.global_step()?;
+                    self.precise = true;
+                }
+                res => res?,
+            }
             fresh_r = false;
             let profile = profile_from_diagonal((0..n).map(|i| self.r[(i, i)]));
             on_iteration(&Iteration {
@@ -594,11 +726,18 @@ impl<'p> Driver<'p> {
             }
             let next = log_potential(&profile);
             // The potential decreases with every swap and deep insertion, by at least
-            // lg(1/delta)/2 for a swap, and stays the same otherwise.
-            if !potential.is_finite() || next < potential - 1e-12 * potential.abs() {
-                (potential, stalled) = (next, 0);
+            // lg(1/delta)/2 for a swap, and stays the same otherwise. In 128-bit reductions, an
+            // iteration whose segments stopped at the cap can shorten the vectors instead.
+            let bits = if I::BITS > 64 { self.entry_bits() } else { 0 };
+            if !potential.is_finite()
+                || next < potential - 1e-12 * potential.abs()
+                || bits < max_bits
+            {
+                (potential, stalled, max_bits) = (next, 0, bits);
+                self.precise = false;
             } else {
                 stalled += 1;
+                self.precise = I::BITS > 64;
                 if stalled >= MAX_STALLED {
                     return Err(Error::Precision(format!(
                         "no progress in {MAX_STALLED} iterations, at iteration {index}"
@@ -639,6 +778,7 @@ impl<'p> Driver<'p> {
                     let a = offset + s * ell;
                     let w = ell.min(n - a);
                     seg.reset(w);
+                    seg.cap = Self::transformation_cap();
                     for c in 0..w {
                         seg.r[c * w..(c + 1) * w].copy_from_slice(&r.col_as_slice(a + c)[a..a + w]);
                     }
@@ -667,13 +807,13 @@ impl<'p> Driver<'p> {
         } = self;
         let segments = &mut segments[..count];
         // Replaces the rows of each changed segment by its transformation times them.
-        let apply = |rows: &mut [i64], seg: &Segment, cols: usize| -> Result<()> {
+        let apply = |rows: &mut [I], seg: &Segment, cols: usize| -> Result<()> {
             if !seg.changed {
                 return Ok(());
             }
             let w = seg.w;
-            let mut out = vec![0; w * cols];
-            intmul::mul(&seg.v, rows, w, w, cols, &mut out)?;
+            let mut out = vec![I::default(); w * cols];
+            I::mul(&seg.v, rows, w, w, cols, &mut out, Shape::General)?;
             rows.copy_from_slice(&out);
             Ok(())
         };
@@ -717,9 +857,12 @@ impl<'p> Driver<'p> {
         let block = r.as_mut().submatrix_mut(h, h, n - h, n - h);
         // Entry (i, j) of the block's transformation is entry (h + i, h + j) of W.
         let wb = &mut w[h * n + h..];
+        let bound = Self::coefficient_bound();
         timed(&mut timings.global, || match p.global_step {
-            GlobalStep::Seysen => global::seysen(block, wb, n, &block_ranges.1, *par),
-            GlobalStep::SizeReduction => global::size_reduce(block, wb, n, &block_ranges.1, *par),
+            GlobalStep::Seysen => global::seysen(block, wb, n, &block_ranges.1, *par, bound),
+            GlobalStep::SizeReduction => {
+                global::size_reduce(block, wb, n, &block_ranges.1, *par, bound)
+            }
         })?;
         let t = Instant::now();
         let res = self.apply_w(h, n).and_then(|()| self.reduce_head());
@@ -736,26 +879,29 @@ impl<'p> Driver<'p> {
         if h == 0 {
             return Ok(());
         }
-        let c: Vec<i64> = (0..h).map(|i| self.basis[i * d + i]).collect();
-        // The quotient k with x - k c in [-|c|/2, |c|/2).
-        let quot = |x: i64, ci: i64| -> i64 {
-            let a = ci.unsigned_abs() as i128;
-            let k = (2 * x as i128 + a).div_euclid(2 * a) as i64;
+        // The head's entries are those of the input, so they fit in 64 bits.
+        let c: Vec<i128> = (0..h).map(|i| self.basis[i * d + i].to_i128()).collect();
+        // The quotient k with x - k c in [-|c|/2, |c|/2), without doubling x.
+        let quot = |x: i128, ci: i128| -> i128 {
+            let a = ci.abs();
+            let (q, r) = (x.div_euclid(a), x.rem_euclid(a));
+            let k = if 2 * r >= a { q + 1 } else { q };
             if ci < 0 { -k } else { k }
         };
-        let reduce = |row: &mut [i64], mut urow: Option<&mut [i64]>| -> Result<()> {
+        let reduce = |row: &mut [I], mut urow: Option<&mut [I]>| -> Result<()> {
             for i in 0..h {
-                let k = quot(row[i], c[i]);
+                let x = row[i].to_i128();
+                let k = quot(x, c[i]);
                 if k == 0 {
                     continue;
                 }
-                row[i] -= k * c[i];
+                // The remainder is at most |c|/2 in absolute value, so it fits.
+                let rem = x - k * c[i];
+                row[i] = I::try_from_i128(rem).expect("a remainder modulo a 64-bit entry");
                 if let Some(u) = urow.as_deref_mut() {
-                    u[i] = u[i].checked_sub(k).ok_or_else(|| {
-                        Error::Overflow(
-                            "an entry of the transformation does not fit in 64 bits".into(),
-                        )
-                    })?;
+                    u[i] = I::try_from_i128(k)
+                        .and_then(|k| u[i].checked_sub(k))
+                        .ok_or_else(|| I::overflow("an entry of the transformation"))?;
                 }
             }
             Ok(())
@@ -771,7 +917,7 @@ impl<'p> Driver<'p> {
         }
         for j in h..n {
             for (i, &ci) in c.iter().enumerate() {
-                let x = self.basis[j * d + i] as f64;
+                let x = self.basis[j * d + i].to_f64();
                 self.r[(i, j)] = if ci < 0 { -x } else { x };
             }
         }
@@ -855,6 +1001,7 @@ impl<'p> Driver<'p> {
                 self.r.as_mut().submatrix_mut(h, h, n - h, n - h),
                 &mut self.w[h * n + h..],
                 n,
+                Self::coefficient_bound(),
             )?;
             if !(global::max_mu(self.r.as_ref().submatrix(h, h, n - h, n - h)) + err <= ETA
                 && global::is_weakly_reduced(self.r.as_ref(), self.p.delta))
@@ -882,11 +1029,11 @@ impl<'p> Driver<'p> {
 /// are reduced against the others but not among themselves, so their rows of $`\mathbf{W}^T`$ end
 /// early. The split is made only when it saves at least a quarter of the triangular product. Few
 /// changed rows before `hi` are multiplied on their own, many with the whole triangular product.
-fn apply_rows(
+fn apply_rows<I: Int>(
     w: &[i64],
     changed: &[usize],
-    m: &mut Vec<i64>,
-    scratch: &mut Vec<i64>,
+    m: &mut Vec<I>,
+    scratch: &mut Vec<I>,
     n: usize,
     rows: std::ops::Range<usize>,
     cols: usize,
@@ -910,14 +1057,14 @@ fn apply_rows(
     let k = hi - lo;
     let whole = lo == 0 && hi == n && 2 * head.len() >= k;
     // Both products read rows lo..hi before either result is written back.
-    let (rows_lo_hi, scratch_view): (&[i64], &mut [i64]) = (&m[lo * cols..hi * cols], scratch);
-    let head_product = || -> Result<Option<Vec<i64>>> {
+    let (rows_lo_hi, scratch_view): (&[I], &mut [I]) = (&m[lo * cols..hi * cols], scratch);
+    let head_product = || -> Result<Option<Vec<I>>> {
         if head.is_empty() {
             return Ok(None);
         }
         if 2 * head.len() >= k {
             if whole {
-                intmul::mul_shaped(
+                I::mul(
                     &w[..n * n],
                     rows_lo_hi,
                     n,
@@ -932,18 +1079,26 @@ fn apply_rows(
                 .flat_map(|c| w[c * n + lo..c * n + hi].iter().copied())
                 .collect();
             let out = &mut scratch_view[..k * cols];
-            intmul::mul_shaped(&block, rows_lo_hi, k, k, cols, out, Shape::Lower)?;
+            I::mul(&block, rows_lo_hi, k, k, cols, out, Shape::Lower)?;
             return Ok(None);
         }
         let wrows: Vec<i64> = head
             .iter()
             .flat_map(|&c| w[c * n + lo..c * n + hi].iter().copied())
             .collect();
-        let mut out = vec![0i64; head.len() * cols];
-        intmul::mul(&wrows, rows_lo_hi, head.len(), k, cols, &mut out)?;
+        let mut out = vec![I::default(); head.len() * cols];
+        I::mul(
+            &wrows,
+            rows_lo_hi,
+            head.len(),
+            k,
+            cols,
+            &mut out,
+            Shape::General,
+        )?;
         Ok(Some(out))
     };
-    let tail_product = || -> Result<Vec<i64>> {
+    let tail_product = || -> Result<Vec<I>> {
         if tail.is_empty() {
             return Ok(Vec::new());
         }
@@ -951,8 +1106,16 @@ fn apply_rows(
             .iter()
             .flat_map(|&c| w[c * n + lo..c * n + hi].iter().copied())
             .collect();
-        let mut out = vec![0i64; tail.len() * cols];
-        intmul::mul(&wrows, rows_lo_hi, tail.len(), k, cols, &mut out)?;
+        let mut out = vec![I::default(); tail.len() * cols];
+        I::mul(
+            &wrows,
+            rows_lo_hi,
+            tail.len(),
+            k,
+            cols,
+            &mut out,
+            Shape::General,
+        )?;
         Ok(out)
     };
     let (head_out, tail_out) = rayon::join(head_product, tail_product);
@@ -976,9 +1139,8 @@ fn apply_rows(
             .iter_mut()
             .zip(&tail_out[q * cols..(q + 1) * cols])
         {
-            *x = x
-                .checked_add(y)
-                .ok_or_else(|| intmul::overflow("an entry of an integer matrix product"))?;
+            *x = Int::checked_add(*x, y)
+                .ok_or_else(|| I::overflow("an entry of an integer matrix product"))?;
         }
     }
     Ok(())
@@ -990,11 +1152,11 @@ fn apply_rows(
 /// vectors, which the reduction exploits (see [`Driver::global_step`]). A q-ary basis with its
 /// q-vectors first has its q-vectors as head. Returns `(0, [])` when the head would have fewer
 /// than two vectors.
-fn detect_head(basis: &[i64], n: usize, d: usize) -> (usize, Vec<usize>) {
+fn detect_head<I: Int>(basis: &[I], n: usize, d: usize) -> (usize, Vec<usize>) {
     let mut used = vec![false; d];
     let mut cols = Vec::new();
     for row in basis.chunks(d).take(n) {
-        let mut nz = row.iter().enumerate().filter(|&(_, &x)| x != 0);
+        let mut nz = row.iter().enumerate().filter(|&(_, &x)| x != I::default());
         match (nz.next(), nz.next()) {
             (Some((j, _)), None) if !used[j] => {
                 used[j] = true;
@@ -1025,5 +1187,6 @@ fn kernel_error(e: KernelError, a: usize, b: usize) -> Error {
         KernelError::NoTermination => Error::Precision(format!(
             "the reduction of segment [{a}, {b}) did not terminate"
         )),
+        KernelError::Capped => unreachable!("the kernels end the reduction at the cap"),
     }
 }

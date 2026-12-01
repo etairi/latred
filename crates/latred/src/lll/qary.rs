@@ -99,7 +99,7 @@ mod tests {
                     ..Default::default()
                 };
                 assert!(p.transform);
-                let red = Driver::new(&b, &p).run(&mut |_| {}).unwrap();
+                let red = Driver::<i64>::new(&b, &p, false).run(&mut |_| {}).unwrap();
                 assert_eq!(red.transform.mul(&b).unwrap(), red.basis);
                 assert_eq!(
                     transform(&b, &red.basis, &s).unwrap(),

@@ -50,6 +50,9 @@ pub(crate) enum KernelError {
     Overflow,
     /// The step budget ran out, so the reduction was probably cycling on rounding errors.
     NoTermination,
+    /// The next size reduction would take an entry of the transformation beyond the segment's
+    /// cap. Not a failure: the kernel stops before it and keeps the transformation so far.
+    Capped,
 }
 
 /// The largest rounding coefficient applied in floating point, $`2^{53}`$.
@@ -181,6 +184,13 @@ pub(crate) struct Segment {
     pub v: Vec<i64>,
     /// Whether the last call changed the segment.
     pub changed: bool,
+    /// The bound on the entries of the transformation at which the reduction of the segment
+    /// stops early, at most $`2^{52}`$, or infinity. The 128-bit reduction caps the
+    /// transformations, so that their products with the long vectors of the basis stay within
+    /// reach of its global step; the next iteration continues the reduction.
+    pub cap: f64,
+    /// The column of the R-factor before a size reduction, restored when the cap stops it.
+    saved: Vec<f64>,
     /// The transformation in double precision, rows of `stride` entries, until `wide`.
     vf: Vec<f64>,
     /// The largest absolute value in each row of `vf`.
@@ -248,6 +258,7 @@ impl Segment {
         self.coef.clear();
         self.changed = false;
         self.overflow = false;
+        self.cap = f64::INFINITY;
         #[cfg(test)]
         {
             self.counters = Counters::default();
@@ -296,6 +307,11 @@ impl Segment {
             self.counters.tests += k as u64;
         }
         self.coef.clear();
+        let capped = self.cap.is_finite();
+        if capped {
+            self.saved.clear();
+            self.saved.extend_from_slice(&self.r[k * w..=k * w + k]);
+        }
         let (lo, hi) = self.r.split_at_mut(k * w);
         let col = &mut hi[..w];
         let mut top = k;
@@ -320,6 +336,18 @@ impl Segment {
             self.coef.push((i, x));
         }
         if !self.coef.is_empty() {
+            if capped {
+                // The transformation stays in doubles below the cap, where `vmax` bounds its rows.
+                let mut bound = self.vmax[k];
+                for &(j, x) in &self.coef {
+                    bound += x.abs() * self.vmax[j];
+                }
+                if bound > self.cap {
+                    self.r[k * w..=k * w + k].copy_from_slice(&self.saved);
+                    self.coef.clear();
+                    return Err(KernelError::Capped);
+                }
+            }
             self.changed = true;
             self.update_transformation(k);
         }
@@ -468,9 +496,13 @@ impl Segment {
 
     #[inline(always)]
     fn lll_portable(&mut self, delta: f64) -> Result<(), KernelError> {
+        debug_assert!(self.cap == f64::INFINITY || self.cap <= EXACT_BOUND);
         self.prepare();
         let mut steps = self.budget();
-        self.lll_prefix(delta, self.w, &mut steps)?;
+        match self.lll_prefix(delta, self.w, &mut steps) {
+            Err(KernelError::Capped) => {}
+            res => res?,
+        }
         self.finish()
     }
 
@@ -510,14 +542,31 @@ impl Segment {
         depth: usize,
         test: DeepTest,
     ) -> Result<(), KernelError> {
+        debug_assert!(self.cap == f64::INFINITY || self.cap <= EXACT_BOUND);
         self.prepare();
-        let w = self.w;
         let mut steps = self.budget();
-        self.lll_prefix(delta, w, &mut steps)?;
+        match self.deep_lll_body(delta, depth, test, &mut steps) {
+            Err(KernelError::Capped) => {}
+            res => res?,
+        }
+        self.finish()
+    }
+
+    /// The reductions of [`deep_lll`](Self::deep_lll), up to [`KernelError::Capped`].
+    #[inline(always)]
+    fn deep_lll_body(
+        &mut self,
+        delta: f64,
+        depth: usize,
+        test: DeepTest,
+        steps: &mut u64,
+    ) -> Result<(), KernelError> {
+        let w = self.w;
+        self.lll_prefix(delta, w, steps)?;
         // Loop invariant: the vectors before k are deep-LLL-reduced.
         let mut k = 1;
         while k < w {
-            steps = steps.checked_sub(1).ok_or(KernelError::NoTermination)?;
+            *steps = steps.checked_sub(1).ok_or(KernelError::NoTermination)?;
             #[cfg(test)]
             {
                 self.counters.steps += 1;
@@ -553,7 +602,7 @@ impl Segment {
                 None => k += 1,
             }
         }
-        self.finish()
+        Ok(())
     }
 
     /// Checks for overflow and writes the transformation to `v`.

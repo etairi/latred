@@ -13,6 +13,10 @@
 //! 64-bit integers if the entries bound every partial sum below $`2^{63}`$, and in 128-bit
 //! integers otherwise.
 //!
+//! A reduction whose 64-bit integers overflow is repeated with 128-bit ones ([`Int`]). Its
+//! products take a 128-bit right factor, split as $`\mathbf{B} = 2^{62} \mathbf{B}_1 +
+//! \mathbf{B}_0`$ into two 64-bit ones ([`mul_wide`]), and keep their results in 128 bits.
+//!
 //! # References
 //!
 //! - [DPS25] L. Ducas, L. N. Pulles, M. Stevens. Towards a Modern LLL Implementation.
@@ -41,13 +45,158 @@ pub(crate) fn max_abs(x: &[i64]) -> u64 {
 }
 
 /// Whether `a` · `b` · `terms` + `extra` stays below $`2^{63}`$, so that 64-bit arithmetic is exact.
+/// The product can exceed $`2^{128}`$ when both factors have entries near $`2^{62}`$, as in 128-bit
+/// reductions, so it is checked.
 pub(crate) fn fits(a: u64, b: u64, terms: usize, extra: u64) -> bool {
-    (a as u128) * (b as u128) * (terms as u128) + (extra as u128) < (1u128 << 63)
+    (a as u128)
+        .checked_mul(b as u128)
+        .and_then(|p| p.checked_mul(terms as u128))
+        .and_then(|p| p.checked_add(extra as u128))
+        .is_some_and(|v| v < (1u128 << 63))
 }
 
 /// The overflow error for `what`.
 pub(crate) fn overflow(what: &str) -> Error {
     Error::Overflow(format!("{what} does not fit in 64 bits"))
+}
+
+/// The overflow error for `what` in a 128-bit reduction.
+pub(crate) fn overflow128(what: &str) -> Error {
+    Error::Overflow(format!("{what} does not fit in 128 bits"))
+}
+
+/// The entries of a product's result: checked 64-bit integers, or 128-bit ones.
+pub(crate) trait Out: Copy + Send + Sync + Default + 'static {
+    /// `x` as an entry, or the overflow error for `what`.
+    fn from_i128(x: i128, what: &str) -> Result<Self>;
+    /// Adds `x` · `y`, for 64-bit entries only where the caller has shown 64-bit arithmetic to
+    /// be exact.
+    fn mac(&mut self, x: i64, y: i64);
+}
+
+impl Out for i64 {
+    fn from_i128(x: i128, what: &str) -> Result<i64> {
+        i64::try_from(x).map_err(|_| overflow(what))
+    }
+    #[inline]
+    fn mac(&mut self, x: i64, y: i64) {
+        *self = self.wrapping_add(x.wrapping_mul(y));
+    }
+}
+
+impl Out for i128 {
+    fn from_i128(x: i128, _: &str) -> Result<i128> {
+        Ok(x)
+    }
+    #[inline]
+    fn mac(&mut self, x: i64, y: i64) {
+        *self += x as i128 * y as i128;
+    }
+}
+
+/// The integers of the basis and of $`\mathbf{U}`$ during a reduction: 64 bits, or 128 bits
+/// when the 64-bit reduction overflowed.
+pub(crate) trait Int: Out + PartialEq + std::fmt::Debug {
+    /// The width, for messages.
+    const BITS: u32;
+    fn from_i64(x: i64) -> Self;
+    fn to_i128(self) -> i128;
+    fn to_f64(self) -> f64;
+    fn is_negative(self) -> bool;
+    fn checked_add(self, other: Self) -> Option<Self>;
+    fn checked_sub(self, other: Self) -> Option<Self>;
+    fn try_from_i128(x: i128) -> Option<Self>;
+    /// `out` = `a` · `b` for the row-major matrices `a` (m × k) and `b` (k × p), exactly.
+    #[allow(clippy::too_many_arguments)]
+    fn mul(
+        a: &[i64],
+        b: &[Self],
+        m: usize,
+        k: usize,
+        p: usize,
+        out: &mut [Self],
+        shape: Shape,
+    ) -> Result<()>;
+    /// The overflow error for `what` at this width.
+    fn overflow(what: &str) -> Error;
+}
+
+impl Int for i64 {
+    const BITS: u32 = 64;
+    fn from_i64(x: i64) -> i64 {
+        x
+    }
+    fn to_i128(self) -> i128 {
+        self as i128
+    }
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+    fn is_negative(self) -> bool {
+        self < 0
+    }
+    fn checked_add(self, other: i64) -> Option<i64> {
+        i64::checked_add(self, other)
+    }
+    fn checked_sub(self, other: i64) -> Option<i64> {
+        i64::checked_sub(self, other)
+    }
+    fn try_from_i128(x: i128) -> Option<i64> {
+        i64::try_from(x).ok()
+    }
+    fn mul(
+        a: &[i64],
+        b: &[i64],
+        m: usize,
+        k: usize,
+        p: usize,
+        out: &mut [i64],
+        shape: Shape,
+    ) -> Result<()> {
+        mul_shaped(a, b, m, k, p, out, shape)
+    }
+    fn overflow(what: &str) -> Error {
+        overflow(what)
+    }
+}
+
+impl Int for i128 {
+    const BITS: u32 = 128;
+    fn from_i64(x: i64) -> i128 {
+        x as i128
+    }
+    fn to_i128(self) -> i128 {
+        self
+    }
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+    fn is_negative(self) -> bool {
+        self < 0
+    }
+    fn checked_add(self, other: i128) -> Option<i128> {
+        i128::checked_add(self, other)
+    }
+    fn checked_sub(self, other: i128) -> Option<i128> {
+        i128::checked_sub(self, other)
+    }
+    fn try_from_i128(x: i128) -> Option<i128> {
+        Some(x)
+    }
+    fn mul(
+        a: &[i64],
+        b: &[i128],
+        m: usize,
+        k: usize,
+        p: usize,
+        out: &mut [i128],
+        shape: Shape,
+    ) -> Result<()> {
+        mul_wide(a, b, m, k, p, out, shape)
+    }
+    fn overflow(what: &str) -> Error {
+        overflow128(what)
+    }
 }
 
 /// The structure of the left factor.
@@ -83,6 +232,65 @@ pub(crate) fn mul_shaped(
     out: &mut [i64],
     shape: Shape,
 ) -> Result<()> {
+    mul_into(a, b, m, k, p, out, shape)
+}
+
+/// `out` = `a` · `b` for a 64-bit left factor and a 128-bit right factor, with a 128-bit result:
+/// the right factor is split as $`2^{62} \mathbf{B}_1 + \mathbf{B}_0`$ with
+/// $`\mathbf{B}_0`$ balanced in $`[-2^{61}, 2^{61})`$, and the two 64-bit products are combined
+/// with checked arithmetic. Fails with [`Error::Overflow`] when an entry of `b` is at least
+/// about $`2^{125}`$ or an entry of the result does not fit in 128 bits.
+pub(crate) fn mul_wide(
+    a: &[i64],
+    b: &[i128],
+    m: usize,
+    k: usize,
+    p: usize,
+    out: &mut [i128],
+    shape: Shape,
+) -> Result<()> {
+    const SPLIT: u32 = 62;
+    let (half, base) = (1i128 << (SPLIT - 1), 1i128 << SPLIT);
+    let mut lo = vec![0i64; b.len()];
+    let mut hi = vec![0i64; b.len()];
+    lo.par_iter_mut()
+        .zip(hi.par_iter_mut())
+        .zip(b.par_iter())
+        .try_for_each(|((l, h), &x)| {
+            let mut r = x.rem_euclid(base);
+            if r >= half {
+                r -= base;
+            }
+            *l = r as i64;
+            *h = i64::try_from((x - r) >> SPLIT)
+                .map_err(|_| overflow128("an entry of a 128-bit factor, split in two,"))?;
+            Ok::<(), Error>(())
+        })?;
+    mul_into(a, &lo, m, k, p, out, shape)?;
+    if hi.iter().any(|&x| x != 0) {
+        let mut top = vec![0i128; m * p];
+        mul_into(a, &hi, m, k, p, &mut top, shape)?;
+        out.par_iter_mut().zip(&top).try_for_each(|(o, &t)| {
+            *o = t
+                .checked_mul(base)
+                .and_then(|v| v.checked_add(*o))
+                .ok_or_else(|| overflow128("an entry of an integer matrix product"))?;
+            Ok::<(), Error>(())
+        })?;
+    }
+    Ok(())
+}
+
+/// The product with results of type `O`, see [`mul_shaped`].
+fn mul_into<O: Out>(
+    a: &[i64],
+    b: &[i64],
+    m: usize,
+    k: usize,
+    p: usize,
+    out: &mut [O],
+    shape: Shape,
+) -> Result<()> {
     debug_assert!(a.len() == m * k && b.len() == k * p && out.len() == m * p);
     debug_assert!(shape == Shape::General || m == k);
     if m == 0 || p == 0 {
@@ -90,7 +298,7 @@ pub(crate) fn mul_shaped(
     }
     let (a_max, b_max) = (max_abs(a), max_abs(b));
     if a_max == 0 || b_max == 0 || k == 0 {
-        out.fill(0);
+        out.fill(O::default());
         return Ok(());
     }
     let exact_i64 = fits(a_max, b_max, k, 0);
@@ -138,13 +346,13 @@ fn digits(max: u64, beta: u32) -> usize {
 
 /// The product with the right factor split into `nd` balanced digits of `beta` bits.
 #[allow(clippy::too_many_arguments)]
-fn mul_f64(
+fn mul_f64<O: Out>(
     a: &[i64],
     b: &[i64],
     m: usize,
     k: usize,
     p: usize,
-    out: &mut [i64],
+    out: &mut [O],
     shape: Shape,
     beta: u32,
     nd: usize,
@@ -187,7 +395,7 @@ fn mul_f64(
             let nr = rows.len() / p;
             // Zero rows of `a` give zero rows of the result, for sparse left factors.
             if a[r0 * k..(r0 + nr) * k].iter().all(|&x| x == 0) {
-                rows.fill(0);
+                rows.fill(O::default());
                 return Ok(());
             }
             // Transposed: (out^T)[:, r0..r0 + nr] = sum over digits of (digits)^T a^T[:, r0..].
@@ -211,8 +419,7 @@ fn mul_f64(
                     for t in (0..nd).rev() {
                         acc = (acc << beta) + col[t * p + j] as i128;
                     }
-                    *o = i64::try_from(acc)
-                        .map_err(|_| overflow("an entry of an integer matrix product"))?;
+                    *o = O::from_i128(acc, "an entry of an integer matrix product")?;
                 }
             }
             Ok(())
@@ -220,8 +427,8 @@ fn mul_f64(
 }
 
 /// Rows `r0..` of the product, in 64-bit arithmetic, which the caller has shown to be exact.
-fn mul_block_i64(a: &[i64], b: &[i64], k: usize, p: usize, r0: usize, rows: &mut [i64]) {
-    rows.fill(0);
+fn mul_block_i64<O: Out>(a: &[i64], b: &[i64], k: usize, p: usize, r0: usize, rows: &mut [O]) {
+    rows.fill(O::default());
     let nrows = rows.len() / p;
     for c0 in (0..p).step_by(COL_BLOCK) {
         let c1 = p.min(c0 + COL_BLOCK);
@@ -236,7 +443,7 @@ fn mul_block_i64(a: &[i64], b: &[i64], k: usize, p: usize, r0: usize, rows: &mut
                     }
                     let brow = &b[kk * p + c0..kk * p + c1];
                     for (o, &y) in orow.iter_mut().zip(brow) {
-                        *o = o.wrapping_add(x.wrapping_mul(y));
+                        o.mac(x, y);
                     }
                 }
             }
@@ -245,13 +452,13 @@ fn mul_block_i64(a: &[i64], b: &[i64], k: usize, p: usize, r0: usize, rows: &mut
 }
 
 /// Rows `r0..` of the product, accumulated in 128-bit integers.
-fn mul_block_i128(
+fn mul_block_i128<O: Out>(
     a: &[i64],
     b: &[i64],
     k: usize,
     p: usize,
     r0: usize,
-    rows: &mut [i64],
+    rows: &mut [O],
 ) -> Result<()> {
     let nrows = rows.len() / p;
     let mut acc = vec![0i128; p];
@@ -272,7 +479,7 @@ fn mul_block_i128(
             }
         }
         for (o, &s) in rows[r * p..(r + 1) * p].iter_mut().zip(&acc) {
-            *o = i64::try_from(s).map_err(|_| overflow("an entry of an integer matrix product"))?;
+            *o = O::from_i128(s, "an entry of an integer matrix product")?;
         }
     }
     Ok(())
@@ -307,6 +514,90 @@ mod tests {
             );
         } else {
             assert!(matches!(res, Err(Error::Overflow(_))), "{m} x {k} x {p}");
+        }
+    }
+
+    /// [`mul_wide`] against products of big integers: equal where the result fits in 128 bits,
+    /// an overflow error otherwise.
+    #[test]
+    fn wide_products_match_big_integers() {
+        use num_bigint::BigInt;
+        let mut rng = Rng::new(7);
+        let wide = |rng: &mut Rng, bits: u32| -> i128 {
+            // A uniform-ish entry of about `bits` bits, of either sign.
+            let hi = rng.range_i64(-(1 << 30), 1 << 30) as i128;
+            let lo = rng.range_i64(0, i64::MAX) as i128;
+            let x = (hi << 63) | lo;
+            if bits >= 126 { x } else { x >> (126 - bits) }
+        };
+        for (m, k, p, abound, bbits, shape) in [
+            (1, 1, 1, 10, 70, Shape::General),
+            (3, 5, 7, 1000, 100, Shape::General),
+            (17, 9, 600, 1 << 20, 90, Shape::General),
+            (40, 300, 33, 1 << 40, 80, Shape::General),
+            (64, 64, 300, 1 << 17, 110, Shape::General),
+            (30, 30, 40, 1 << 30, 60, Shape::Lower),
+            (20, 50, 20, i64::MAX / 4, 120, Shape::General),
+            (8, 8, 8, 1 << 62, 124, Shape::General),
+        ] {
+            let mut a: Vec<i64> = (0..m * k).map(|_| rng.range_i64(-abound, abound)).collect();
+            if shape == Shape::Lower {
+                for i in 0..m {
+                    for j in i + 1..k {
+                        a[i * k + j] = 0;
+                    }
+                }
+            }
+            let b: Vec<i128> = (0..k * p).map(|_| wide(&mut rng, bbits)).collect();
+            let expected: Vec<Option<i128>> = (0..m * p)
+                .map(|ij| {
+                    let (i, j) = (ij / p, ij % p);
+                    let s: BigInt = (0..k)
+                        .map(|t| BigInt::from(a[i * k + t]) * BigInt::from(b[t * p + j]))
+                        .sum();
+                    i128::try_from(&s).ok()
+                })
+                .collect();
+            let mut out = vec![0i128; m * p];
+            let res = mul_wide(&a, &b, m, k, p, &mut out, shape);
+            if expected.iter().all(Option::is_some) {
+                res.unwrap_or_else(|e| panic!("{m} x {k} x {p}: {e}"));
+                assert!(
+                    out.iter().zip(&expected).all(|(x, e)| Some(*x) == *e),
+                    "{m} x {k} x {p}"
+                );
+            } else {
+                assert!(matches!(res, Err(Error::Overflow(_))), "{m} x {k} x {p}");
+            }
+        }
+        // A right factor beyond the split's range is refused.
+        let mut out = vec![0i128; 1];
+        assert!(matches!(
+            mul_wide(&[1], &[1i128 << 126], 1, 1, 1, &mut out, Shape::General),
+            Err(Error::Overflow(_))
+        ));
+    }
+
+    /// The 128-bit results of 64-bit factors, beyond 64 bits.
+    #[test]
+    fn products_with_128_bit_results() {
+        let mut rng = Rng::new(9);
+        for (m, k, p, abound, bbound) in [
+            (3, 5, 7, 1 << 40, 1 << 40),
+            (40, 300, 33, 1 << 40, 1 << 40),
+            (9, 70, 300, 1 << 60, 1 << 62),
+        ] {
+            let a: Vec<i64> = (0..m * k).map(|_| rng.range_i64(-abound, abound)).collect();
+            let b: Vec<i64> = (0..k * p).map(|_| rng.range_i64(-bbound, bbound)).collect();
+            let mut out = vec![0i128; m * p];
+            mul_into(&a, &b, m, k, p, &mut out, Shape::General).unwrap();
+            for (ij, &o) in out.iter().enumerate() {
+                let (i, j) = (ij / p, ij % p);
+                let s: i128 = (0..k)
+                    .map(|t| a[i * k + t] as i128 * b[t * p + j] as i128)
+                    .sum();
+                assert_eq!(o, s, "{m} x {k} x {p}");
+            }
         }
     }
 

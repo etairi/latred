@@ -15,6 +15,7 @@
 //! parallelism makes it faster than faer's sequential decomposition.
 
 use crate::dd::Dd;
+use crate::intmul::Int;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::qr::no_pivoting::factor::{
     qr_in_place, qr_in_place_scratch, recommended_block_size,
@@ -143,12 +144,12 @@ impl Qr {
     }
 
     /// Loads basis vectors `from..` into the columns of `a`.
-    fn load(&mut self, basis: &[i64], from: usize) {
+    fn load<I: Int>(&mut self, basis: &[I], from: usize) {
         let d = self.d;
         for j in from..self.n {
             let col = self.a.col_as_slice_mut(j);
             for (x, &y) in col.iter_mut().zip(&basis[j * d..(j + 1) * d]) {
-                *x = y as f64;
+                *x = y.to_f64();
             }
         }
     }
@@ -165,7 +166,12 @@ impl Qr {
     /// vectors, so the R-factor is $`|c_i|`$ on their diagonal and the coordinates of the later
     /// vectors, signed like $`c_i`$, in their rows, and only the trailing block, the later
     /// vectors without their first `skip` coordinates, is decomposed.
-    pub fn r_factor_skip(&mut self, basis: &[i64], skip: usize, r: &mut Mat<f64>) -> Result<()> {
+    pub fn r_factor_skip<I: Int>(
+        &mut self,
+        basis: &[I],
+        skip: usize,
+        r: &mut Mat<f64>,
+    ) -> Result<()> {
         let (n, d) = (self.n, self.d);
         if skip >= n {
             return self.extract(basis, n, r);
@@ -219,13 +225,13 @@ impl Qr {
     /// Writes the R-factor into `r`, with a nonnegative diagonal and zeros below it: the first
     /// `skip` rows from `basis` (see [`r_factor_skip`](Self::r_factor_skip)), the others from
     /// the decomposition in `a`.
-    fn extract(&self, basis: &[i64], skip: usize, r: &mut Mat<f64>) -> Result<()> {
+    fn extract<I: Int>(&self, basis: &[I], skip: usize, r: &mut Mat<f64>) -> Result<()> {
         let (n, d) = (self.n, self.d);
         for j in 0..n {
             let dst = r.col_as_slice_mut(j);
             if j < skip {
                 dst.fill(0.0);
-                dst[j] = (basis[j * d + j] as f64).abs();
+                dst[j] = basis[j * d + j].to_f64().abs();
                 continue;
             }
             let src = &self.a.col_as_slice(j)[..=j];
@@ -235,8 +241,12 @@ impl Qr {
                 ));
             }
             for (i, x) in dst[..skip].iter_mut().enumerate() {
-                let c = basis[j * d + i] as f64;
-                *x = if basis[i * d + i] < 0 { -c } else { c };
+                let c = basis[j * d + i].to_f64();
+                *x = if basis[i * d + i].is_negative() {
+                    -c
+                } else {
+                    c
+                };
             }
             dst[skip..=j].copy_from_slice(&src[skip..]);
             dst[j + 1..].fill(0.0);
@@ -326,8 +336,8 @@ impl Qr {
 /// doubles, for when the decomposition in double precision is too inaccurate (see
 /// [`error_bound`]): Householder reflections on the coordinates after the first `skip`, whose
 /// rows are extracted exactly as in [`Qr::r_factor_skip`].
-pub(crate) fn r_factor_dd(
-    basis: &[i64],
+pub(crate) fn r_factor_dd<I: Int>(
+    basis: &[I],
     n: usize,
     d: usize,
     skip: usize,
@@ -339,7 +349,7 @@ pub(crate) fn r_factor_dd(
         .flat_map(|i| {
             basis[i * d + skip..(i + 1) * d]
                 .iter()
-                .map(|&x| Dd::from_i64(x))
+                .map(|x| Dd::from_i128(x.to_i128()))
         })
         .collect();
     let mut rr = vec![Dd::ZERO; m * m];
@@ -381,12 +391,16 @@ pub(crate) fn r_factor_dd(
         let dst = r.col_as_slice_mut(j);
         dst.fill(0.0);
         if j < skip {
-            dst[j] = (basis[j * d + j] as f64).abs();
+            dst[j] = basis[j * d + j].to_f64().abs();
             continue;
         }
         for (i, x) in dst[..skip].iter_mut().enumerate() {
-            let c = basis[j * d + i] as f64;
-            *x = if basis[i * d + i] < 0 { -c } else { c };
+            let c = basis[j * d + i].to_f64();
+            *x = if basis[i * d + i].is_negative() {
+                -c
+            } else {
+                c
+            };
         }
         // A nonnegative diagonal: row i of the block negated where its diagonal entry is negative.
         let jj = j - skip;
@@ -402,13 +416,19 @@ pub(crate) fn r_factor_dd(
 /// [`Qr::r_factor_skip`] computes it with the head `skip`: the largest
 /// $`16 n \varepsilon \|\mathbf{b}_i'\| / R_{ii}`$ over the vectors after the head, with
 /// $`\mathbf{b}_i'`$ the coordinates of $`\mathbf{b}_i`$ after `skip`, which are the ones
-/// factored.
-pub(crate) fn error_bound(basis: &[i64], n: usize, d: usize, skip: usize, r: &Mat<f64>) -> f64 {
+/// factored. It is the criterion of the rank check, used as a relative error.
+pub(crate) fn error_bound<I: Int>(
+    basis: &[I],
+    n: usize,
+    d: usize,
+    skip: usize,
+    r: &Mat<f64>,
+) -> f64 {
     (skip..n)
         .map(|i| {
             let norm = basis[i * d + skip..(i + 1) * d]
                 .iter()
-                .map(|&x| (x as f64) * (x as f64))
+                .map(|&x| x.to_f64() * x.to_f64())
                 .sum::<f64>()
                 .sqrt();
             16.0 * n as f64 * f64::EPSILON * norm / r[(i, i)]

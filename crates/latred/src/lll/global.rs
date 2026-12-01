@@ -18,8 +18,17 @@ use super::dense::{matmul, solve_upper};
 use crate::intmul::{self, fits, max_abs, overflow};
 use crate::{Error, Result};
 
-/// $`2^{53}`$: integers up to this size are exact in a double.
-const EXACT: f64 = 9_007_199_254_740_992.0;
+/// $`2^{53}`$: integers up to this size are exact in a double. The 64-bit reduction bounds the
+/// rounding coefficients and the entries of $`\mathbf{W}`$ that enter floating-point products by
+/// it.
+pub(crate) const EXACT: f64 = 9_007_199_254_740_992.0;
+
+/// $`2^{62}`$: the bound of the 128-bit reduction. Doubles of at least $`2^{52}`$ are integers,
+/// so its larger rounding coefficients are still integers, stored exactly in 64 bits, and
+/// $`\mathbf{W}`$ stays unimodular. Its products in doubles and the R-factor after the step are
+/// then approximate, which only weakens the step: every iteration starts with a new QR
+/// decomposition of the exact basis, and the final check computes its own.
+pub(crate) const WIDE: f64 = 4_611_686_018_427_387_904.0;
 
 /// The intervals of the iterative reductions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,19 +83,25 @@ fn babai_ranges(m: usize) -> Vec<Option<(usize, usize)>> {
 /// Rounds a coefficient half to even, as NumPy's `rint` and Python's `round` do, and checks
 /// that it is exact as a double.
 #[inline]
-fn round_coefficient(x: f64) -> Result<f64> {
+fn round_coefficient(x: f64, bound: f64) -> Result<f64> {
     let y = x.round_ties_even();
-    if y.is_finite() && y.abs() <= EXACT {
+    if y.is_finite() && y.abs() <= bound {
         Ok(y)
     } else {
         Err(Error::Precision(format!(
-            "a rounding coefficient of the global step is {x:e}, beyond the exact range of doubles"
+            "a rounding coefficient of the global step is {x:e}, beyond {}",
+            if bound == EXACT {
+                "the exact range of doubles"
+            } else {
+                "2^62"
+            }
         )))
     }
 }
 
-/// The block of `w` with rows `r0..r0 + nr` and columns `c0..c0 + nc`, as doubles, which must be
-/// exact, where `w` stores columns from `base` on, each of length `n`, column-major.
+/// The block of `w` with rows `r0..r0 + nr` and columns `c0..c0 + nc`, as doubles, with entries
+/// at most `bound`, where `w` stores columns from `base` on, each of length `n`, column-major.
+#[allow(clippy::too_many_arguments)]
 fn block_to_f64(
     w: &[i64],
     n: usize,
@@ -95,12 +110,14 @@ fn block_to_f64(
     nr: usize,
     nc: usize,
     c0: usize,
+    bound: f64,
 ) -> Result<Mat<f64>> {
     let col = |b: usize| &w[(c0 + b - base) * n + r0..(c0 + b - base) * n + r0 + nr];
-    if (0..nc).any(|b| col(b).iter().any(|x| x.unsigned_abs() > 1 << 53)) {
-        return Err(Error::Precision(
-            "an entry of the global transformation exceeds 2^53".into(),
-        ));
+    if (0..nc).any(|b| col(b).iter().any(|x| x.unsigned_abs() as f64 > bound)) {
+        return Err(Error::Precision(format!(
+            "an entry of the global transformation exceeds {}",
+            if bound == EXACT { "2^53" } else { "2^62" }
+        )));
     }
     Ok(Mat::from_fn(nr, nc, |a, b| col(b)[a] as f64))
 }
@@ -117,9 +134,15 @@ fn store_block(w: &mut [i64], n: usize, r0: usize, c0: usize, x: MatRef<'_, f64>
 
 /// The base cases: $`\mathbf{b}_{i+1} \gets \mathbf{b}_{i+1} - \lfloor R_{i,i+1} / R_{ii} \rceil
 /// \mathbf{b}_i`$, where the columns of `w` are `n` apart.
-fn base_cases(r: &mut MatMut<'_, f64>, w: &mut [i64], n: usize, base: &[usize]) -> Result<()> {
+fn base_cases(
+    r: &mut MatMut<'_, f64>,
+    w: &mut [i64],
+    n: usize,
+    base: &[usize],
+    bound: f64,
+) -> Result<()> {
     for &i in base {
-        let u = round_coefficient(-(r[(i, i + 1)] / r[(i, i)]))?;
+        let u = round_coefficient(-(r[(i, i + 1)] / r[(i, i)]), bound)?;
         w[(i + 1) * n + i] = u as i64;
         r[(i, i + 1)] += r[(i, i)] * u;
     }
@@ -188,11 +211,12 @@ pub(crate) fn seysen(
     stride: usize,
     ranges: &Ranges,
     par: Par,
+    bound: f64,
 ) -> Result<()> {
     let m = r.nrows();
     let mids: HashMap<(usize, usize), usize> =
         ranges.ranges.iter().map(|&(i, j, k)| ((i, k), j)).collect();
-    seysen_node(r, w, stride, 0, m, &mids, par)
+    seysen_node(r, w, stride, 0, m, &mids, par, bound)
 }
 
 /// Intervals at least this long reduce their two halves in parallel.
@@ -200,6 +224,7 @@ const PARALLEL_SPAN: usize = 64;
 
 /// Seysen's reduction of the interval $`[i, k)`$: `r` is its diagonal block of the R-factor and
 /// `w` holds columns $`i, \dots, k - 1`$ of $`\mathbf{W}`$, each of length $`n`$.
+#[allow(clippy::too_many_arguments)]
 fn seysen_node(
     mut r: MatMut<'_, f64>,
     w: &mut [i64],
@@ -208,13 +233,14 @@ fn seysen_node(
     k: usize,
     mids: &HashMap<(usize, usize), usize>,
     par: Par,
+    bound: f64,
 ) -> Result<()> {
     let m = k - i;
     if m < 2 {
         return Ok(());
     }
     if m == 2 {
-        let u = round_coefficient(-(r[(0, 1)] / r[(0, 0)]))?;
+        let u = round_coefficient(-(r[(0, 1)] / r[(0, 0)]), bound)?;
         w[n + i] = u as i64;
         r[(0, 1)] += r[(0, 0)] * u;
         return Ok(());
@@ -225,16 +251,16 @@ fn seysen_node(
     let (w1, w2) = w.split_at_mut(m1 * n);
     if m >= PARALLEL_SPAN {
         let (a, b) = rayon::join(
-            || seysen_node(r11.rb_mut(), &mut *w1, n, i, j, mids, par),
-            || seysen_node(r22.rb_mut(), &mut *w2, n, j, k, mids, par),
+            || seysen_node(r11.rb_mut(), &mut *w1, n, i, j, mids, par, bound),
+            || seysen_node(r22.rb_mut(), &mut *w2, n, j, k, mids, par, bound),
         );
         a?;
         b?;
     } else {
-        seysen_node(r11.rb_mut(), &mut *w1, n, i, j, mids, par)?;
-        seysen_node(r22.rb_mut(), &mut *w2, n, j, k, mids, par)?;
+        seysen_node(r11.rb_mut(), &mut *w1, n, i, j, mids, par, bound)?;
+        seysen_node(r22.rb_mut(), &mut *w2, n, j, k, mids, par, bound)?;
     }
-    combine(r11.rb(), r12, w1, w2, n, (i, j, k), par)
+    combine(r11.rb(), r12, w1, w2, n, (i, j, k), par, bound)
 }
 
 /// The combination step of Seysen's reduction for the interval $`[i, k)`$ split at $`j`$, with
@@ -242,6 +268,7 @@ fn seysen_node(
 /// $`\mathbf{U}_{12}' = \lfloor -\mathbf{S}_{11}^{-1}\mathbf{S}_{12}' \rceil`$,
 /// $`\mathbf{R}_{12} \gets \mathbf{S}_{12}' + \mathbf{S}_{11}\mathbf{U}_{12}'`$ and
 /// $`\mathbf{W}_{12} \gets \mathbf{W}_{11}\mathbf{U}_{12}'`$, column block by column block.
+#[allow(clippy::too_many_arguments)]
 fn combine(
     s11: MatRef<'_, f64>,
     r12: MatMut<'_, f64>,
@@ -250,6 +277,7 @@ fn combine(
     n: usize,
     (i, j, k): (usize, usize, usize),
     par: Par,
+    bound: f64,
 ) -> Result<()> {
     let (m1, m2) = (j - i, k - j);
     let cs = m2.div_ceil(2 * rayon::current_num_threads()).max(16);
@@ -268,7 +296,7 @@ fn combine(
                 if identity {
                     sc.copy_from(r12.submatrix(0, c0, m1, nc));
                 } else {
-                    let u22 = block_to_f64(w2, n, j, 0, c0 + nc, nc, c0)?;
+                    let u22 = block_to_f64(w2, n, j, 0, c0 + nc, nc, c0, bound)?;
                     matmul(
                         sc.rb_mut(),
                         Accum::Replace,
@@ -296,7 +324,7 @@ fn combine(
             for b in 0..nc {
                 let mut any = false;
                 for a in 0..m1 {
-                    let u = round_coefficient(-x[(a, b)])?;
+                    let u = round_coefficient(-x[(a, b)], bound)?;
                     x[(a, b)] = u;
                     xc[b * m1 + a] = u as i64;
                     any |= u != 0.0;
@@ -359,12 +387,13 @@ pub(crate) fn size_reduce(
     n: usize,
     ranges: &Ranges,
     par: Par,
+    bound: f64,
 ) -> Result<()> {
-    base_cases(&mut r, w, n, &ranges.base)?;
+    base_cases(&mut r, w, n, &ranges.base, bound)?;
     for &(i, j, k) in &ranges.ranges {
         let (m1, m2) = (j - i, k - j);
         // T = R12 U22.
-        let u22 = block_to_f64(w, n, j, 0, m2, m2, j)?;
+        let u22 = block_to_f64(w, n, j, 0, m2, m2, j, bound)?;
         let mut t = Mat::<f64>::zeros(m1, m2);
         matmul(
             t.as_mut(),
@@ -381,6 +410,7 @@ pub(crate) fn size_reduce(
             t.as_mut(),
             u12.as_mut(),
             par,
+            bound,
         )?;
         r.rb_mut().submatrix_mut(i, j, m1, m2).copy_from(t.as_ref());
         // U12 = U11 U12'.
@@ -406,6 +436,7 @@ pub(crate) fn size_reduce_columns(
     mut r: MatMut<'_, f64>,
     w: &mut [i64],
     stride: usize,
+    bound: f64,
 ) -> Result<f64> {
     let m = r.nrows();
     if m < 2 {
@@ -424,7 +455,7 @@ pub(crate) fn size_reduce_columns(
             let mut u = vec![0i64; j];
             let mut total = 1.0f64;
             for i in (0..j).rev() {
-                let y = round_coefficient(-(t[i] / r0[(i, i)]))?;
+                let y = round_coefficient(-(t[i] / r0[(i, i)]), bound)?;
                 if y != 0.0 {
                     for (a, &x) in t[..=i].iter_mut().zip(&r0.col_as_slice(i)[..=i]) {
                         *a += y * x;
@@ -460,6 +491,7 @@ fn nearest_plane(
     mut t: MatMut<'_, f64>,
     mut u: MatMut<'_, f64>,
     par: Par,
+    bound: f64,
 ) -> Result<()> {
     let (m, p) = (rr.nrows(), t.ncols());
     let around = babai_ranges(m);
@@ -468,7 +500,7 @@ fn nearest_plane(
         let rjj = rr[(jj, jj)];
         let inv = 1.0 / rjj;
         for c in 0..p {
-            let y = round_coefficient(-(inv * t[(jj, c)]))?;
+            let y = round_coefficient(-(inv * t[(jj, c)]), bound)?;
             u[(jj, c)] = y;
             t[(jj, c)] += rjj * y;
         }
@@ -645,7 +677,7 @@ mod tests {
             for i in 0..n {
                 w[i * n + i] = 1;
             }
-            size_reduce(r.as_mut(), &mut w, n, &reduction_ranges(n), Par::Seq).unwrap();
+            size_reduce(r.as_mut(), &mut w, n, &reduction_ranges(n), Par::Seq, EXACT).unwrap();
             check_transform(&r0, &r, &w);
             assert!(
                 max_mu(r.as_ref()) <= 0.5 + 1e-9,
@@ -668,7 +700,7 @@ mod tests {
                 w[i * n + i] = 1;
             }
             let rg = reduction_ranges(n);
-            seysen(r.as_mut(), &mut w, n, &rg, Par::Seq).unwrap();
+            seysen(r.as_mut(), &mut w, n, &rg, Par::Seq, EXACT).unwrap();
             check_transform(&r0, &r, &w);
             // [DPS25, Def. 1]: |(R11^-1 R12)_ab| <= 1/2 for every triple, and the base cases are
             // size-reduced. With Remark 2, the superdiagonal is size-reduced.

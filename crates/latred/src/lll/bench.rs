@@ -178,19 +178,43 @@ fn bench_global_steps() {
         let seysen = pool.install(|| {
             best(r, || {
                 let mut rr = r0.clone();
-                super::global::seysen(rr.as_mut(), &mut w, n, &ranges, Par::Seq).unwrap();
+                super::global::seysen(
+                    rr.as_mut(),
+                    &mut w,
+                    n,
+                    &ranges,
+                    Par::Seq,
+                    super::global::EXACT,
+                )
+                .unwrap();
             })
         });
         let seysen_par = pool.install(|| {
             best(r, || {
                 let mut rr = r0.clone();
-                super::global::seysen(rr.as_mut(), &mut w, n, &ranges, Par::rayon(t)).unwrap();
+                super::global::seysen(
+                    rr.as_mut(),
+                    &mut w,
+                    n,
+                    &ranges,
+                    Par::rayon(t),
+                    super::global::EXACT,
+                )
+                .unwrap();
             })
         });
         let size = pool.install(|| {
             best(r, || {
                 let mut rr = r0.clone();
-                super::global::size_reduce(rr.as_mut(), &mut w, n, &ranges, Par::Seq).unwrap();
+                super::global::size_reduce(
+                    rr.as_mut(),
+                    &mut w,
+                    n,
+                    &ranges,
+                    Par::Seq,
+                    super::global::EXACT,
+                )
+                .unwrap();
             })
         });
         // A lower unitriangular T, row-major, as the global step applies it.
@@ -252,7 +276,15 @@ fn bench_seysen_threads() {
             let d = pool.install(|| {
                 best(reps(n), || {
                     let mut rr = r0.clone();
-                    super::global::seysen(rr.as_mut(), &mut w, n, &ranges, Par::Seq).unwrap();
+                    super::global::seysen(
+                        rr.as_mut(),
+                        &mut w,
+                        n,
+                        &ranges,
+                        Par::Seq,
+                        super::global::EXACT,
+                    )
+                    .unwrap();
                 })
             });
             line += &format!(" | {t} threads {}", ms(d));
