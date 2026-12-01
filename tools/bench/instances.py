@@ -22,19 +22,33 @@ from datetime import datetime, timezone
 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import INSTANCES, OPT, SEEDS, SETS, instance_path, latticegen_command, parse_range, sha256
+from common import (INSTANCES, OPT, SEEDS, SETS, bit_length, instance_path, latticegen_command, parse_range,
+                    scramble, sha256)
 
 
-def generate(set_name, seeds, force):
+def selected(set_name, dims=None, bits=None):
+    """The (n, q) of a set, restricted to the dimensions `dims` and the bit lengths `bits` of q."""
+    return [(n, q) for n, q in SETS[set_name]
+            if (not dims or n in dims) and (not bits or bit_length(q) in bits)]
+
+
+def generate(set_name, seeds, force, dims=None, bits=None):
     out_dir = INSTANCES / set_name
     out_dir.mkdir(parents=True, exist_ok=True)
     commands = []
-    for n, q in SETS[set_name]:
+    params = selected(set_name, dims, bits)
+    for n, q in params:
         for seed in seeds:
             path = instance_path(set_name, n, q, seed)
             cmd = latticegen_command(n, q, seed)
-            commands.append(" ".join(["latticegen"] + cmd[1:]) + f" > {path.name}")
+            scrambled = isinstance(q, str) and q.startswith("scrambled")
+            post = f" | scramble {bit_length(q)} {seed}" if scrambled else ""
+            commands.append(" ".join(["latticegen"] + cmd[1:]) + post + f" > {path.name}")
             if path.exists() and not force:
+                continue
+            if scrambled:
+                text = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+                path.write_text(scramble(text, bit_length(q), seed))
                 continue
             with open(path, "w") as f:
                 subprocess.run(cmd, stdout=f, check=True)
@@ -43,7 +57,7 @@ def generate(set_name, seeds, force):
     version = subprocess.run([str(OPT / "bin" / "fplll"), "--version"], capture_output=True, text=True)
     meta = {
         "set": set_name,
-        "parameters": SETS[set_name],
+        "parameters": params,
         "seeds": list(seeds),
         "generator": version.stdout.splitlines()[0] if version.stdout else "unknown",
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -70,11 +84,15 @@ def main():
     ap.add_argument("--seeds", default=f"{SEEDS[0]}-{SEEDS[-1]}")
     ap.add_argument("--force", action="store_true", help="regenerate existing files")
     ap.add_argument("--check", action="store_true", help="only compare checksums")
+    ap.add_argument("--dims", help="only these dimensions, such as 128,256 or 16-64")
+    ap.add_argument("--bits", help="only moduli of these bit lengths, such as 30-40 (S3, S3X)")
     args = ap.parse_args()
     if args.check:
         sys.exit(0 if all([check(s) for s in args.sets]) else 1)
+    dims = set(parse_range(args.dims)) if args.dims else None
+    bits = set(parse_range(args.bits)) if args.bits else None
     for s in args.sets:
-        generate(s, parse_range(args.seeds), args.force)
+        generate(s, parse_range(args.seeds), args.force, dims, bits)
 
 
 if __name__ == "__main__":

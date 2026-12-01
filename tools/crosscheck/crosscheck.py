@@ -162,17 +162,17 @@ def outputs(args):
             inp = instance_path(args.set, n, q, seed)
             out = OUTPUTS / args.set / args.dir / inp.name
             if inp.exists() and out.exists() and out.stat().st_size > 0:
-                cases.append((n, seed, inp, out))
+                cases.append((n, q, seed, inp, out))
     if not cases:
         sys.exit(f"crosscheck: no outputs in {OUTPUTS / args.set / args.dir}")
 
     def one(case):
-        n, seed, inp, out = case
-        row = {"set": args.set, "dir": args.dir, "n": n, "seed": seed}
+        n, q, seed, inp, out = case
+        row = {"set": args.set, "dir": args.dir, "n": n, "q": q, "seed": seed}
         row.update(check_output(args, inp, out, lll=not args.lattice_only))
         return dict(row, verdict=verdict(row))
 
-    return cases, one, ["set", "dir", "n", "seed"]
+    return cases, one, ["set", "dir", "n", "q", "seed"]
 
 
 def mus(basis):

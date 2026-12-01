@@ -17,8 +17,9 @@ How the tools are called:
   other options.
 
 Wall time is measured around the process, user and system time and peak memory come from wait4.
-Every output is checked with `latred verify` against its input. Rows are appended as soon as an
-instance finishes, so an interrupted run keeps its results, and --resume skips what is done.
+latred is the tree's release build unless LATRED_BIN names another binary. Every output is
+checked with `latred verify` against its input. Rows are appended as soon as an instance
+finishes, so an interrupted run keeps its results, and --resume skips what is done.
 
 [DPS25] L. Ducas, L. N. Pulles, M. Stevens. Towards a Modern LLL Implementation. ASIACRYPT 2025.
 https://eprint.iacr.org/2025/774
@@ -40,18 +41,21 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from pathlib import Path
 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import (BENCH, OPT, OUTPUTS, RESULTS, ROOT, SEEDS, SETS, git_commit, instance_path,
+from common import (BENCH, OPT, OUTPUTS, RESULTS, ROOT, SEEDS, SETS, bit_length, git_commit, instance_path,
                     machine, machine_tag, parse_range, versions)
 
 BLASTER = BENCH / "src" / "BLASter"
-LATRED = ROOT / "target" / "release" / "latred"
+# The latred binary that runs, by default the tree's release build.
+LATRED = Path(os.environ.get("LATRED_BIN", ROOT / "target" / "release" / "latred"))
 FIELDS = ["date", "machine", "cpu", "set", "n", "q", "seed", "tool", "tool_version", "threads",
           "blas_threads", "cpus", "status", "exit_code", "wall_s", "user_s", "sys_s", "maxrss_mb",
           "lattice_verified", "lll_reduced", "weakly_reduced", "size_reduced", "max_mu",
-          "min_lovasz", "slope", "rhf", "log_potential", "log2_b1", "iterations", "t_qr", "t_lll",
+          "min_lovasz", "lll_certain", "slope", "rhf", "log_potential", "log2_b1", "iterations",
+          "t_qr", "t_lll",
           "t_seysen", "t_matmul", "note", "latred_commit", "command"]
 BLASTER_TIMES = {"QR-decomp.": "t_qr", "LLL-red.": "t_lll", "Seysen-red.": "t_seysen",
                  "Size-red.": "t_seysen", "Matrix-mul.": "t_matmul"}
@@ -147,6 +151,23 @@ def run_process(cmd, stdout_path, env, cpus, timeout):
             "timed_out": p.returncode < 0 and wall >= timeout, "stderr": stderr}
 
 
+def xcheck_lattice(inst, out, cpus):
+    """Whether `out` generates the lattice of `inst`, by FLINT (tools/crosscheck/build.sh), for
+    inputs that are not q-ary, where `latred verify` cannot tell without the transformation; None
+    when xcheck is not built."""
+    xcheck = OPT / "bin" / "xcheck"
+    if not xcheck.exists():
+        return None
+    cmd = [str(xcheck), str(inst), str(out), "--no-lll"]
+    if cpus and platform.system() == "Linux":
+        cmd = ["taskset", "-c", ",".join(map(str, cpus))] + cmd
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])["lattice"] == "same"
+    except (ValueError, IndexError, KeyError):
+        return None
+
+
 def verify(latred, inst, out, cpus):
     """Checks an output with `latred verify`, on the run's own CPUs so as not to disturb others."""
     cmd = [str(latred), "verify", "--input", str(inst), "--output", str(out)]
@@ -158,9 +179,13 @@ def verify(latred, inst, out, cpus):
         return {"bad_output": r.stderr.strip()[:200]}
     v = json.loads(r.stdout)
     lll, q = v["lll"], v["quality"]
-    return {"lattice_verified": v["lattice"]["verified"], "lll_reduced": lll["lll_reduced"],
+    lattice = v["lattice"]["verified"]
+    if lattice is None:
+        lattice = xcheck_lattice(inst, out, cpus)
+    return {"lattice_verified": lattice, "lll_reduced": lll["lll_reduced"],
             "weakly_reduced": lll["weakly_reduced"], "size_reduced": lll["size_reduced"],
-            "max_mu": lll["max_mu"], "min_lovasz": lll["min_lovasz"], "slope": q["slope"],
+            "max_mu": lll["max_mu"], "min_lovasz": lll["min_lovasz"],
+            "lll_certain": lll.get("certain", ""), "slope": q["slope"],
             "rhf": q["rhf"], "log_potential": q["log_potential"], "log2_b1": q["log2_b1"]}
 
 
@@ -176,6 +201,8 @@ def main():
     ap.add_argument("--flatter-alpha", help="flatter only: -alpha at every dimension, instead of "
                     "0.043 from n = 1024 on")
     ap.add_argument("--dims", help="comma-separated subset of the dimensions")
+    ap.add_argument("--bits", help="subset of the bit lengths of q, such as 30-40 (S3, S3X)")
+    ap.add_argument("--families", help="S4: comma-separated families, such as knapsack,ntru")
     ap.add_argument("--seeds", default=f"{SEEDS[0]}-{SEEDS[-1]}")
     ap.add_argument("--jobs", type=int, default=1, help="instances run at the same time")
     ap.add_argument("--cpus", help="Linux: CPUs to pin to, split among the jobs, e.g. 0-15")
@@ -200,7 +227,11 @@ def main():
         sys.exit("--flatter-alpha is for flatter")
     extra = shlex.split(args.extra)
     dims = set(parse_range(args.dims)) if args.dims else None
+    bits = set(parse_range(args.bits)) if args.bits else None
+    families = args.families.split(",") if args.families else None
     tasks = [(n, q, s) for n, q in SETS[args.set] if dims is None or n in dims
+             if bits is None or bit_length(q) in bits
+             if families is None or re.sub(r"\d+$", "", str(q)) in families
              for s in parse_range(args.seeds)]
     tasks.sort(key=lambda t: -t[0])  # longest first
     date = datetime.now(timezone.utc).strftime("%Y-%m-%d")

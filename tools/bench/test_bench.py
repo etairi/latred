@@ -1,8 +1,9 @@
 """Tests of the benchmark harness that need no competitor installed."""
 
+import re
 import unittest
 
-from common import SETS, is_prime, latticegen_command, next_prime, parse_range
+from common import SETS, bit_length, instance_path, is_prime, latticegen_command, next_prime, parse_range, scramble
 from run import parse_blaster_stderr, parse_latred_stderr, tool_command
 
 # What BLASter prints with -v, from its README at commit a3ce954.
@@ -31,6 +32,51 @@ class TestHarness(unittest.TestCase):
         self.assertEqual(SETS["S2Y"], [(2048, 4563402761)])
         self.assertTrue(is_prime(4563402761))
         self.assertGreater(4563402761, 2 ** 32)
+
+    def test_s3(self):
+        self.assertEqual(len(SETS["S3"]), 32 * 55)
+        self.assertEqual(SETS["S3"][0], (16, 1021))
+        self.assertEqual(SETS["S3"][-1], (512, 2 ** 64 - 59))
+        self.assertTrue(all(q.bit_length() == b for (n, q), b in zip(SETS["S3"][:55], range(10, 65))))
+        self.assertEqual(SETS["S3X"][0], (1024, 1021))
+        # Miller-Rabin against trial division on small numbers, and on known primes.
+        trial = [n for n in range(3000) if n > 1 and all(n % d for d in range(2, int(n ** 0.5) + 1))]
+        self.assertEqual([n for n in range(3000) if is_prime(n)], trial)
+        self.assertTrue(is_prime(2 ** 61 - 1) and not is_prime(2 ** 61 + 1))
+
+    def test_s4_families(self):
+        self.assertIn((128, "knapsack62"), SETS["S4"])
+        self.assertIn((512, "ntru128"), SETS["S4"])
+        self.assertEqual(len(SETS["S4"]), 36)
+        self.assertEqual(latticegen_command(64, "scrambled128", 2)[3:], ["u", "64", "16"])
+        self.assertEqual(latticegen_command(128, "knapsack62", 3)[1:], ["-randseed", "3", "r", "128", "62"])
+        self.assertEqual(latticegen_command(256, "uniform32", 0)[3:], ["u", "256", "32"])
+        self.assertEqual(latticegen_command(512, "ntru60", 1)[3:], ["n", "256", "60", "b"])
+        self.assertEqual(instance_path("S4", 128, "knapsack62", 3).name, "n128_knapsack62_s3.lat")
+        self.assertEqual(instance_path("S2", 128, 631, 0).name, "n128_q631_s0.lat")
+        self.assertEqual((bit_length("ntru60"), bit_length(631)), (60, 10))
+
+    def test_scramble(self):
+        text = "[[1 0 0]\n[0 1 0]\n[0 0 1]\n]\n"
+        out = scramble(text, 40, 7)
+        self.assertEqual(out, scramble(text, 40, 7))
+        rows = [[int(x) for x in r.split()] for r in re.findall(r"\[([^\[\]]+)\]", out)]
+        self.assertEqual(len(rows), 3)
+        self.assertGreaterEqual(max(abs(x) for r in rows for x in r).bit_length(), 40)
+        # Unimodular: the determinant stays 1 up to sign, by exact elimination over Fractions.
+        from fractions import Fraction
+        m = [[Fraction(x) for x in r] for r in rows]
+        det = Fraction(1)
+        for k in range(3):
+            p = next(i for i in range(k, 3) if m[i][k] != 0)
+            if p != k:
+                m[k], m[p] = m[p], m[k]
+                det = -det
+            det *= m[k][k]
+            for i in range(k + 1, 3):
+                f = m[i][k] / m[k][k]
+                m[i] = [a - f * b for a, b in zip(m[i], m[k])]
+        self.assertEqual(abs(det), 1)
 
     def test_flatter_alpha(self):
         alpha = lambda cmd: cmd[cmd.index("-alpha") + 1] if "-alpha" in cmd else None
