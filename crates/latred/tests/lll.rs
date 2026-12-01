@@ -319,7 +319,12 @@ fn automatic_segments_fall_back_to_64() {
     // The fallback to lifting would hide the failure of the larger segments.
     p.lift = latred::lll::Lift::Never;
     p.segment = 96;
-    let large_fails = matches!(reduce(&b, &p), Err(Error::Precision(_)));
+    // A 64-bit reduction that runs out of precision is repeated with 128-bit integers.
+    let large_fails = match reduce(&b, &p) {
+        Err(Error::Precision(_)) => true,
+        Ok(red) => red.wide,
+        Err(e) => panic!("{e}"),
+    };
     p.segment = 0;
     let red = reduce(&b, &p).unwrap();
     assert_eq!(red.segment, if large_fails { 64 } else { 96 });

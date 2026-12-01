@@ -427,13 +427,17 @@ fn reduce_ordered(
         match res {
             // A 64-bit integer overflowed: again with 128-bit ones.
             Err(Error::Overflow(_)) if !wide => wide = true,
-            // A 128-bit reduction ran out of precision: again with double-double R-factors
-            // wherever the double ones may be inaccurate, see `Driver::careful`.
-            Err(Error::Precision(_)) if wide && !careful => careful = true,
+            // A 128-bit reduction ran out of precision, or the 64-bit transformation of its
+            // global step overflowed: again with double-double R-factors wherever the double ones
+            // may be inaccurate, see `Driver::careful`.
+            Err(Error::Precision(_) | Error::Overflow(_)) if wide && !careful => careful = true,
             // The larger segments ran out of precision: again with the segments of [DPS25].
             Err(Error::Precision(_)) if params.segment == 0 && inner.segment != SMALL_SEGMENT => {
                 inner.segment = SMALL_SEGMENT;
             }
+            // A 64-bit reduction ran out of precision: again with 128-bit integers, whose global
+            // steps take coefficients up to 2^62 instead of 2^53.
+            Err(Error::Precision(_)) if !wide => wide = true,
             res => break res?,
         }
     };
@@ -477,7 +481,10 @@ fn reduce_wide(
         attempts += 1;
         let driver = Driver::<i128>::from_entries(entries.clone(), n, d, &inner, careful);
         match driver.run_raw(on_iteration) {
-            Err(Error::Precision(_)) if !careful => careful = true,
+            // As in `reduce_ordered`: out of precision, or the 64-bit transformation of a global
+            // step overflowed, so again with double-double R-factors wherever the double ones may
+            // be inaccurate.
+            Err(Error::Precision(_) | Error::Overflow(_)) if !careful => careful = true,
             Err(Error::Precision(_)) if params.segment == 0 && inner.segment != SMALL_SEGMENT => {
                 inner.segment = SMALL_SEGMENT;
             }
@@ -793,17 +800,17 @@ impl<'p, I: Int> Driver<'p, I> {
         if !degenerate {
             return Ok(());
         }
-        // The check runs on the input, whose entries fit in 64 bits.
-        let entries = self
-            .basis
-            .iter()
-            .map(|x| i64::try_from(x.to_i128()))
-            .collect::<std::result::Result<Vec<i64>, _>>()
-            .map_err(|_| intmul::overflow("an entry of the basis"))?;
-        let b = IntMatrix::from_vec(n, d, entries).expect("n x d entries");
+        // The ranks modulo primes below 2^31, of the entries reduced modulo each.
         let mut rng = Rng::new(RANK_SEED);
         for _ in 0..RANK_PRIMES {
-            if rank_mod(&b, random_prime(&mut rng)) == n {
+            let p = random_prime(&mut rng);
+            let entries = self
+                .basis
+                .iter()
+                .map(|x| x.to_i128().rem_euclid(i128::from(p)) as i64)
+                .collect();
+            let b = IntMatrix::from_vec(n, d, entries).expect("n x d entries");
+            if rank_mod(&b, p) == n {
                 return Err(Error::Precision(
                     "the basis vectors are linearly independent, but too close to dependent \
                      for double precision"
