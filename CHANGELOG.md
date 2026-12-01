@@ -1,10 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-02)
 
 latred now reduces bases beyond the range of 64-bit integers and double precision, by repeating
-a reduction with more where it fails. The 64-bit reduction in double precision runs first, as in
-0.2.2, so bases within its range are reduced as before.
+a reduction with more where it fails: q-ary bases with moduli of up to 64 bits at every dimension
+up to 512, where 0.2.1 reached 35 to 42 bits, up to 60 bits at dimension 1024 and 54 bits at
+dimension 2048, the largest tried, NTRU-like bases with 62-bit moduli up to dimension 512, and
+bases with entries of any size by lifting. The 64-bit reduction in double precision runs first,
+as in 0.2.2: on all 170 bases of S1 and S2 it returned the same bases as 0.2.2, byte for byte, and
+took as long, within 2.3% in medians of 10 runs with 8 threads at dimensions 256 to 1024.
+
 Code written for 0.2.x compiles unchanged unless it builds a `verify::LllReport` or matches all
 its fields, since `LllReport` gains two fields and becomes non-exhaustive. Otherwise the API only
 gains items, `Reduction` gains a matrix type parameter that defaults to `IntMatrix`, and the
@@ -15,7 +20,9 @@ other structures that gain fields were non-exhaustive already.
   global steps take rounding coefficients up to 2⁶² and whose segments cap the entries of their
   transformations at 2³⁰. Double-double R-factors follow iterations without progress and global
   steps whose coefficients leave their range, and a careful attempt computes them wherever double
-  precision may be inaccurate.
+  precision may be inaccurate. A global step whose coefficients leave the range of a 64-bit
+  transformation even then is Seysen's reduction with a 128-bit transformation, with coefficients
+  up to 2¹⁰⁰, applied exactly. NTRU-like bases of dimension 512 with 62-bit moduli need it.
 - **Larger moduli.** The rank check after the first QR decomposition runs on the coordinates
   after leading multiples of coordinate vectors, which lets q-ary bases with larger moduli
   through.

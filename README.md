@@ -16,10 +16,11 @@ than flatter with 8 threads up to 1024. Its deep-LLL was 2.8× to 57× faster th
 1024. On one thread, latred's LLL was faster than fplll at every dimension up to 1024, the largest
 that fplll has finished, by 9,500× at 1024. Since 0.2.1, a check of rounding errors at the end makes
 latred slower on some of these bases: with 0.2.2, by 6% and 4% on those of dimension 512 and 1024
-that were compared. The development version also reduces q-ary bases with moduli of up to 64 bits
-at every dimension up to 512, where BLASter's region ends between 54 bits (dimension 16) and 32
-bits (dimension 512), up to 60 bits at dimension 1024 and 54 bits, the largest tried, at dimension
-2048, and bases with entries of any size, such as knapsack bases with 512-bit entries.
+that were compared, and 0.3.0 takes as long as 0.2.2. Since 0.3.0 latred also reduces q-ary
+bases with moduli of up to 64 bits at every dimension up to 512, where BLASter's region ends
+between 54 bits (dimension 16) and 32 bits (dimension 512), up to 60 bits at dimension 1024 and
+54 bits, the largest tried, at dimension 2048, NTRU-like bases with 62-bit moduli up to dimension
+512, and bases with entries of any size, such as knapsack bases with 512-bit entries.
 The tables are in
 [docs/performance.md](https://github.com/etairi/latred/blob/main/docs/performance.md).
 

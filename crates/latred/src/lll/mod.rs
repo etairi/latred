@@ -36,10 +36,12 @@
 //! Seysen's reduction produces \[DPS25, Remark 2\], so Lovász' condition still holds. The result is
 //! checked again before it is returned.
 //!
-//! Every update of the basis and of $`\mathbf{U}`$ is exact: integer overflow, non-finite values,
-//! rounding coefficients beyond $`2^{53}`$ and lack of progress return an error. The R-factor is
-//! computed in double precision, which limits the bases that can be reduced, as for BLASter
-//! \[DPS25, Sec. 5.4\].
+//! Every update of the basis and of $`\mathbf{U}`$ is exact. The reduction runs in 64-bit integers
+//! with R-factors in double precision, which limits the bases it can reduce, as for BLASter
+//! \[DPS25, Sec. 5.4\]. Integer overflow, non-finite values, rounding coefficients beyond
+//! $`2^{53}`$ and lack of progress end it, and it is repeated with more: smaller segments, 128-bit
+//! integers with double-double R-factors and 128-bit global transformations where those are
+//! needed, and lifting (see [`reduce`]). An error is returned only when every attempt fails.
 //!
 //! The code follows BLASter at commit `a3ce954`, by Léo Ducas, Ludo Pulles and Marc Stevens, under
 //! the MIT license.

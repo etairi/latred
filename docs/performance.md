@@ -25,7 +25,8 @@ LLL returned it unchanged.
   S2, but since 0.2.1 the final check computes a double-double R-factor at dimensions 512 and
   1024. In medians of 10 alternating runs with 8 threads, 0.2.0 took 1.90 s and 4.11 s there,
   0.2.1 2.06 s and 4.80 s, and 0.2.2, whose double-double decomposition is faster, 2.01 s and
-  4.26 s. At dimension 256 all three took 0.43 s. BLASter at commit a3ce954 with the given
+  4.26 s. At dimension 256 all three took 0.43 s. 0.3.0 returned the same bases as 0.2.2 and took
+  as long, within 2.3% in two such comparisons. BLASter at commit a3ce954 with the given
   number of threads and one BLAS thread (NumPy's OpenBLAS 0.3.34). flatter at commit d2b8026,
   with `-alpha 0.043` from n = 1024 on, as in [DPS25, Fig. 6]. fplll 5.5.0 with its defaults, on
   one thread.
@@ -138,11 +139,11 @@ tried was reduced and verified. For latred, these are three bases (seeds 0 to 2)
 length, each generating the lattice of its input and δ-LLL-reduced, and FLINT certified all 990
 outputs as described in [verification.md](verification.md#checking-with-other-libraries). For
 BLASter, it is one basis (seed 0) at every bit length, generating the lattice of its input and
-satisfying Lovász' condition, as BLASter's outputs do (see above). The unreleased version is the development branch
-that follows 0.2.1, whose additions [reduction.md](reduction.md#precision-and-integer-width)
+satisfying Lovász' condition, as BLASter's outputs do (see above). latred 0.3.0 reaches the
+larger moduli with the fallbacks that [reduction.md](reduction.md#precision-and-integer-width)
 describes. latred 0.2.1 was tried from 26 to 50 bits.
 
-| n | latred 0.2.1 | latred, unreleased | BLASter |
+| n | latred 0.2.1 | latred 0.3.0 | BLASter |
 |---|---|---|---|
 | 16 | 42 | 64 | 54 |
 | 32 | 41 | 64 | 53 |
@@ -158,30 +159,33 @@ describes. latred 0.2.1 was tried from 26 to 50 bits.
     failed with errors or timed out above.
 
 The set S3X extends S3 to dimensions 1024 and 2048, with one basis (seed 0) at every bit length,
-up to 64 bits at dimension 1024 and up to 54 bits at dimension 2048. The unreleased version
-reduced every basis of dimension 1024 up to 60 bits, and FLINT certified all 51 outputs.
+up to 64 bits at dimension 1024 and up to 54 bits at dimension 2048. latred 0.3.0 reduced every
+basis of dimension 1024 up to 60 bits, and FLINT certified all 51 outputs.
 [reduction.md](reduction.md#limitations) describes the failures from 61 bits on. At dimension 2048
 it reduced every basis tried, up to 54 bits: FLINT certified the outputs from 40 bits on, and
 `latred verify` checked the others. latred 0.2.1, tried from 28 to 34 bits, reduced them up to 31
-bits at dimension 1024 and 32 bits at dimension 2048. With 8 threads, the unreleased version took
-4.8 s at 30 bits, 16 s at 40 bits, 217 s at 50 bits and 637 s at 60 bits at dimension 1024, and
-13 s, 55 s, 760 s and 1783 s at 30, 40, 50 and 54 bits at dimension 2048.
+bits at dimension 1024 and 32 bits at dimension 2048. With 8 threads, latred 0.3.0 took 4.7 s at
+30 bits, 19 s at 40 bits and 116 s to 903 s from 50 to 60 bits at dimension 1024, and 11 s at 30
+bits, 52 s at 40 bits and 320 s to 638 s from 50 to 54 bits at dimension 2048. The time does not
+grow steadily with the modulus: at dimension 1024 it took 903 s at 58 bits and 167 s at 60 bits.
 
-The largest moduli take latred longer: at n = 512, with 8 threads, 2.1 s at 30 bits, 9.6 s at
-50 bits, 32 s at 60 bits and 62 s at 64 bits. On a few bases of S3 (seed 0), with 4 threads for
-latred, flatter and BLASter, and one for fplll, on nodes that other jobs kept busy (BLASter's
-times come from its run over S3, on another node than the others):
+The largest moduli take latred longer: at n = 512, with 8 threads, 2.2 s at 30 bits, 9.3 s at
+50 bits, 14 s at 60 bits and 30 s at 64 bits (medians of three runs on seed 0). At 64 bits,
+double-double QR decompositions take 17 of the 30 s. On a few bases of S3 (seed 0), with 4
+threads for latred, flatter and BLASter, and one for fplll, on nodes that other jobs kept busy
+(BLASter's times come from its run over S3, on another node than the others, and latred's are
+medians of three runs):
 
-| n | lg q | latred, unreleased | BLASter | flatter | fplll |
+| n | lg q | latred 0.3.0 | BLASter | flatter | fplll |
 |---|---|---|---|---|---|
-| 128 | 30 | 0.209 s | 0.865 s (4.1×) | 5.05 s (24×) | 2.91 s (14×) |
-| 128 | 40 | 0.353 s | 1.01 s (2.9×) | 5.82 s (16×) | 4.00 s (11×) |
+| 128 | 30 | 0.205 s | 0.865 s (4.2×) | 5.05 s (25×) | 2.91 s (14×) |
+| 128 | 40 | 0.356 s | 1.01 s (2.8×) | 5.82 s (16×) | 4.00 s (11×) |
 | 128 | 50 | 0.604 s | fails | 6.02 s (10×) | 5.00 s (8.3×) |
-| 128 | 60 | 0.724 s | fails | 6.72 s (9.3×) | 29.0 s (40×) |
-| 256 | 30 | 0.687 s | 1.95 s (2.8×) | 41.2 s (60×) | 1378 s (2006×) |
-| 256 | 40 | 1.07 s | fails | 45.2 s (42×) | 1902 s (1775×) |
-| 256 | 50 | 1.86 s | fails | 53.8 s (29×) | 2506 s (1349×) |
-| 256 | 60 | 2.53 s | fails | 53.3 s (21×) | 2222 s (880×) |
+| 128 | 60 | 0.708 s | fails | 6.72 s (9.5×) | 29.0 s (41×) |
+| 256 | 30 | 0.578 s | 1.95 s (3.4×) | 41.2 s (71×) | 1378 s (2384×) |
+| 256 | 40 | 1.14 s | fails | 45.2 s (40×) | 1902 s (1669×) |
+| 256 | 50 | 1.89 s | fails | 53.8 s (29×) | 2506 s (1329×) |
+| 256 | 60 | 2.54 s | fails | 53.3 s (21×) | 2222 s (874×) |
 
 flatter's outputs on these bases generate the lattice of their input but are not δ-LLL-reduced:
 flatter stops at its own goal, described below.
@@ -197,7 +201,7 @@ latred, flatter and BLASter and one for fplll, on a node that other jobs kept bu
 counted generates the lattice of its input. Those of latred and fplll are δ-LLL-reduced, and
 FLINT certified all of latred's. BLASter reads only 64-bit entries.
 
-| family | b | latred, unreleased | BLASter | flatter | fplll |
+| family | b | latred 0.3.0 | BLASter | flatter | fplll |
 |---|---|---|---|---|---|
 | knapsack | 32 | 0.012 s | 0.586 s (51×) | 0.401 s (35×) | 0.065 s (5.6×) |
 | knapsack | 62 | 0.108 s | fails | 0.534 s (4.9×) | 0.090 s (0.83×) |

@@ -121,9 +121,10 @@ otherwise repeats itself with more:
    [Entries of any size](#entries-of-any-size)), unless `Params::lift` is `Lift::Never`, and its
    first error is returned if that fails too.
 
-A reduction that succeeds in 64-bit integers takes none of these steps. On the S2 bases of
-dimension 512 and 1024 that were compared, it returned the same bases as 0.2.1, byte for byte,
-and took as long.
+A reduction that succeeds in 64-bit integers takes none of these steps. On all 170 bases of S1
+and S2 it returned the same bases as 0.2.2, byte for byte, and on those of dimension 256 to 1024
+that were timed it took as long, within 2.3% in medians of 10 runs with 8 threads in two
+comparisons.
 
 **Rounding errors of the R-factor.** A Householder QR decomposition in double precision is the
 exact decomposition of a basis whose vectors moved by up to about
