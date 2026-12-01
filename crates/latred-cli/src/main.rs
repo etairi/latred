@@ -233,6 +233,8 @@ fn lll_json(r: &LllReport) -> Value {
         "min_lovasz": if r.min_lovasz.is_finite() { json!(r.min_lovasz) } else { Value::Null },
         "lovasz_index": r.lovasz_index,
         "exact": r.exact,
+        "error": if r.error.is_finite() { json!(r.error) } else { Value::Null },
+        "certain": r.certain,
     })
 }
 
@@ -516,8 +518,8 @@ fn run(cli: Cli) -> Result<(Value, bool), String> {
             let ok = v.lattice.is_verified()
                 && match require {
                     Require::Lattice => true,
-                    Require::Weak => v.lll.weakly_reduced,
-                    Require::Lll => v.lll.lll_reduced(),
+                    Require::Weak => v.lll.weakly_reduced && v.lll.certain,
+                    Require::Lll => v.lll.lll_reduced() && v.lll.certain,
                 };
             Ok((
                 json!({ "lattice": lattice, "lll": lll_json(&v.lll), "quality": quality_json(&v.quality), "ok": ok }),

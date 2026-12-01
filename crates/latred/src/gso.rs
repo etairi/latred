@@ -114,6 +114,13 @@ impl<T: Real> RFactor<T> {
     pub fn diag(&self, i: usize) -> T {
         self.data[i * self.n + i]
     }
+
+    /// The R-factor with the row-major n × n entries `data`, for tests.
+    #[cfg(test)]
+    pub(crate) fn from_row_major(n: usize, data: Vec<T>) -> Self {
+        assert_eq!(data.len(), n * n);
+        RFactor { n, data }
+    }
 }
 
 /// Work above which the reflections of one column are applied in parallel.
