@@ -1,5 +1,69 @@
 # Changelog
 
+## Unreleased
+
+latred now reduces bases beyond the range of 64-bit integers and double precision, by repeating
+a reduction with more where it fails. On the S2 bases of dimension 512 and 1024 that were
+compared, it returned the same bases as 0.2.1, byte for byte, as fast. Where the corrected error
+estimate below asks for a double-double R-factor in the final check, a basis can differ from
+0.2.1's. Contrary to 0.2.1's changelog, its final check does compute that R-factor on the S2
+bases of dimension 512 and 1024: their bases are the same as 0.2.0's, but they take 15% and 13%
+longer than with 0.2.0, and so with this version (see docs/performance.md).
+Code written for 0.2.x compiles unchanged unless it builds a `verify::LllReport` or matches all
+its fields, since `LllReport` gains two fields and becomes non-exhaustive. Otherwise the API only
+gains items, `Reduction` gains a matrix type parameter that defaults to `IntMatrix`, and the
+other structures that gain fields were non-exhaustive already.
+
+- **Fix.** The estimate of the rounding errors of the R-factor, which decides whether the final
+  check runs in double or double-double precision, took each column's own term,
+  16 n ε ‖bᵢ‖ / Rᵢᵢ, but missed that Rᵢⱼ moves with the length of the later vector bⱼ. A
+  development version returned NTRU-like bases of dimension 128 and 256 with 62-bit moduli that
+  are not size-reduced, with |μᵢⱼ| up to 16.8. The estimate now takes the smallest Rᵢᵢ up to j,
+  and the final check adds the R-factor's error, times the coefficients of the size reduction, to
+  the |μᵢⱼ| it compares with η. 0.2.1 has the same estimate, but returned only δ-LLL-reduced
+  bases on the NTRU-like, knapsack and uniform bases tried, where its 64-bit reduction fails
+  earlier. The estimate is not a bound, as 0.2.1's changelog has it: it held with a wide margin on
+  the Seysen-reduced bases on which the final check decides, but it can be far too small on
+  size-reduced ones, as with `--global size`, and the Lovász ratios get no allowance for it (see
+  the limitations in docs/reduction.md).
+- **128-bit integers.** A reduction whose 64-bit integers overflow, or which runs out of precision
+  with the segments of [DPS25], is repeated with 128-bit integers (`Reduction::wide`), whose
+  global steps take rounding coefficients up to 2⁶² and whose segments cap the entries of their
+  transformations at 2³⁰. Double-double R-factors follow iterations without progress and global
+  steps whose coefficients leave their range, and a careful attempt computes them wherever double
+  precision may be inaccurate.
+- **Larger moduli.** The rank check after the first QR decomposition runs on the coordinates
+  after leading multiples of coordinate vectors, which lets q-ary bases with larger moduli
+  through.
+- **Entries of any size.** `BigMatrix` (with `num_bigint::BigInt` entries, re-exported as
+  `latred::BigInt`), `io::parse_basis`, `read_basis` and `read_basis_file` (`io::Basis`),
+  `io::format_big_matrix` and `write_big_matrix`, and `lll::reduce_big` and `reduce_big_with`.
+  q-ary bases with moduli of up to 120 bits are reduced in 128-bit integers, other bases by
+  lifting: with their columns scaled to their most significant bits first [SMSV14], each step's
+  transformation applied exactly, until the basis itself fits the reduction.
+  `Reduction::lifts` and `Timings::lift` report the lifting steps.
+- **Lifting after failures.** `Params::lift` (`Lift::Auto` by default, `Always`, `Never`) and
+  `Params::lift_bits`: `reduce` repeats a reduction that fails for lack of precision or of
+  128-bit integers by lifting, and returns its first error if that fails too.
+- **Command-line tool.** `latred lll` reads entries of any size and writes them when the output
+  needs them, with `--lift` and `--lift-bits`, and `-v` reports `wide`, `lifts` and `t_lift`.
+  `latred stats` and `latred verify` accept entries of any size: `verify::verify_big` checks a
+  given transformation by exact Freivalds tests and its determinant modulo random primes, and the
+  LLL conditions exactly or in double-double (`verify::lll_report_big`, `lll_report_exact_big`,
+  `transform_matches_big`, `unimodular_sign_big`, `stats::profile_big`, `quality_big`).
+- **Certainty of the LLL check.** The double-double check of the LLL conditions repeats its QR
+  decomposition with the coordinates reversed and reports the largest difference relative to the
+  diagonal (`LllReport::error`), and whether the conditions are decided despite it
+  (`LllReport::certain`). The check had reported q-ary bases of dimension 1024 with 52- to 60-bit
+  moduli as not reduced, which FLINT certified. `latred verify` reports `error` and `certain`, and
+  `--require weak` and `--require lll` need a certain answer.
+- **Benchmarks.** The harness has the sets S3 and S3X (q-ary, lg q = 10 to 64, dimensions 16 to
+  2048) and S4 (knapsack, uniform and NTRU-like bases with entries of up to 512 bits, and bases
+  scrambled by random unimodular matrices), `--bits`, `--families`, and `LATRED_BIN` for the
+  binary to run, and checks lattices beyond q-ary ones with FLINT when `tools/crosscheck` is
+  built, and records in `lll_certain` whether the verifier could decide the LLL conditions. The
+  cross-check's outputs mode records the modulus of each case.
+
 ## 0.2.1 (2026-11-30)
 
 - **Fix.** The final check decided whether the basis is δ-LLL-reduced on an R-factor computed in
@@ -96,3 +160,6 @@ The first release, of the library `latred` and of the command-line tool `latred-
 
 [DPS25] L. Ducas, L. N. Pulles, M. Stevens. Towards a Modern LLL Implementation. ASIACRYPT 2025.
 https://eprint.iacr.org/2025/774
+
+[SMSV14] Saruchi, I. Morel, D. Stehlé, G. Villard. LLL Reducing with the Most Significant Bits.
+ISSAC 2014, pages 367–374. https://doi.org/10.1145/2608628.2608645

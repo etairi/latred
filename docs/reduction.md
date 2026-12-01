@@ -1,10 +1,11 @@
 # LLL reduction
 
-`latred lll`, and the function `latred::lll::reduce` behind it, LLL-reduces a basis with the
-segmented algorithm of BLASter [DPS25]. For an input basis $`\mathbf{B}`$, with basis vectors as
-rows, it returns a $`\delta`$-LLL-reduced basis $`\mathbf{B}'`$ of the same lattice together
-with the unimodular matrix $`\mathbf{U}`$ such that $`\mathbf{B}' = \mathbf{U}\mathbf{B}`$, or an
-error.
+`latred lll`, and the functions `latred::lll::reduce` and `reduce_big` behind it, LLL-reduce a
+basis with the segmented algorithm of BLASter [DPS25]. For an input basis $`\mathbf{B}`$, with
+basis vectors as rows, they return a $`\delta`$-LLL-reduced basis $`\mathbf{B}'`$ of the same
+lattice together with the unimodular matrix $`\mathbf{U}`$ such that
+$`\mathbf{B}' = \mathbf{U}\mathbf{B}`$, or an error. `reduce` takes and returns 64-bit
+integers, `reduce_big` integers of any size (see [Entries of any size](#entries-of-any-size)).
 
 ```sh
 latred gen qary 256 128 829561 --seed 1 > in.lat
@@ -75,6 +76,99 @@ updated in every iteration: a vector $`\mathbf{v}`$ of the lattice is $`\mathbf{
 for the $`\mathbf{u}`$ whose entries are the coordinates of $`\mathbf{v}`$ at the identity
 columns and $`(v_j - \sum_i v_i a_{ij}) / q`$ at the q-columns.
 
+## Precision and integer width
+
+The reduction runs in 64-bit integers and double precision for as long as they suffice, and
+otherwise repeats itself with more:
+
+1. **Smaller segments.** With the segment size left to latred, a reduction whose larger segments
+   run out of precision is repeated with $`\ell = 64`$ (see [Segment size](#segment-size)).
+2. **128-bit integers.** A reduction whose 64-bit integers overflow, or which still runs out of
+   precision, is repeated with 128-bit integers for the basis and $`\mathbf{U}`$
+   (`Reduction::wide`). Products with a 128-bit factor split it into two 64-bit digits and stay
+   exact. The global steps take rounding coefficients up to $`2^{62}`$ instead of $`2^{53}`$:
+   doubles of that size are integers, so the transformation stays exact. A segment stops before
+   an entry of its transformation exceeds $`2^{30}`$, its R-factor column restored, so that the
+   products of transformations with the long vectors of such bases fit in 128 bits: with
+   $`2^{50}`$, global coefficients reached $`2^{85}`$ on q-ary bases of dimension 128 with 50-bit
+   moduli, with $`2^{30}`$ these were reduced.
+3. **Double-double R-factors.** A 128-bit reduction computes the R-factor in double-double
+   precision after an iteration without progress, and when the coefficients of a global step
+   leave their range. One that still runs out of precision, or whose global step's 64-bit
+   transformation overflows, is repeated in a careful mode that computes in double-double every
+   R-factor whose rounding errors may exceed $`2^{-10}`$ of a diagonal entry (see below). Doing so
+   in every iteration made a q-ary basis of dimension 2048 with a 42-bit modulus nine times
+   slower, and the estimate is pessimistic: on q-ary bases of dimension 512 with 46-bit moduli it
+   exceeded 1 in most iterations, while double precision succeeded there four times faster.
+4. **Lifting.** A reduction that fails in all these attempts is repeated by lifting (see
+   [Entries of any size](#entries-of-any-size)), unless `Params::lift` is `Lift::Never`, and its
+   first error is returned if that fails too.
+
+A reduction that succeeds in 64-bit integers takes none of these steps. On the S2 bases of
+dimension 512 and 1024 that were compared, it returned the same bases as 0.2.1, byte for byte,
+and took as long.
+
+**Rounding errors of the R-factor.** A Householder QR decomposition in double precision is the
+exact decomposition of a basis whose vectors moved by up to about
+$`16 n \varepsilon \lVert\mathbf{b}_j\rVert`$. With the earlier vectors held fixed, this moves
+$`R_{ij}`$, and so $`\mu_{ji} = R_{ij} / R_{ii}`$, by up to about
+$`16 n \varepsilon \lVert\mathbf{b}_j\rVert / R_{ii}`$, and latred estimates the errors of an
+R-factor by the largest of these over $`i \le j`$. This is an estimate, not a bound: the moves of
+the earlier vectors also turn the directions against which the later ones are measured, by more
+the worse the basis is conditioned. On the Seysen-reduced bases on which the final check decides,
+compared with a double-double R-factor of the basis with its coordinates reversed, the R-factors
+in double precision were 110 to 1500 times more accurate than estimated (NTRU-like, knapsack and
+uniform bases of dimension 128), and those in double-double within $`1.1 \cdot 10^{-15}`$ of a
+diagonal entry (q-ary bases of dimension 512 to 2048, NTRU-like ones of dimension 128 and 256). On
+size-reduced bases the estimate can be far too small (see [Limitations](#limitations)). The final
+check computes the R-factor in double-double when the estimate exceeds $`2^{-20}`$, adds the
+remaining error, multiplied by the coefficients of the size reduction, to the $`|\mu_{ij}|`$ that
+it compares with $`\eta`$, and fails with a `Precision` error when even double-double is not
+accurate enough (see [Issues found](#issues-found)).
+
+**The rank check** after the first QR decomposition runs on the coordinates after the leading
+multiples of coordinate vectors (see [Algorithm](#algorithm)), whose Gram–Schmidt norms are known
+exactly. On q-ary bases this lets larger moduli through: at dimension 16, up to 54 bits instead
+of 42.
+
+## Entries of any size
+
+`latred lll` reads entries of any size, and `latred::BigMatrix` holds them, with
+`latred::io::parse_basis` and its relatives to read them. A basis whose entries fit in 64 bits is
+reduced as above, and written as such when the output fits too. `latred::lll::reduce_big` reduces
+the others, and those whose reduction fails or whose output does not fit:
+
+- **q-ary bases** with a modulus of up to 120 bits are reduced in 128-bit integers, in the
+  reversed order, so that their q-vectors stay exact. Lifting them (below) would not work from
+  dimension 512 on: after a lifting step the basis is no longer q-ary, and the Gram–Schmidt norms
+  of a reduced q-ary basis of that dimension spread too far for double precision.
+- **Other bases are lifted**: reduced with their most significant bits first, an idea of
+  [SMSV14], here column by column. A lifting step scales every column of $`\mathbf{B}`$ to
+  `lift_bits` bits, $`\mathbf{C} = \lfloor \mathbf{B}\mathbf{D} \rceil`$ with
+  $`\mathbf{D} = \operatorname{diag}(2^{-s_j})`$, reduces $`\mathbf{C}`$ as above, and replaces
+  $`\mathbf{B}`$ by $`\mathbf{U}\mathbf{B}`$ for the transformation $`\mathbf{U}`$ of that
+  reduction, computed exactly. Columns that are short already, such as the identity part of a
+  knapsack basis, keep all their bits. Once every column has at most `lift_bits` bits, the basis
+  itself is reduced, so the output is $`\delta`$-LLL-reduced as above, whatever the lifting
+  steps did.
+- A scaled basis too close to singular, as when the rows of $`\mathbf{B}`$ agree in their
+  leading bits, is reduced with an identity block appended, $`(\mathbf{C} \mid \mathbf{I})`$,
+  whose rows are independent. A scaled basis that still runs out of precision, or whose
+  transformation overflows, is scaled to narrower columns.
+- When the steps stop shortening the scaled columns, the reduction continues on the full entries
+  in 128-bit integers, which reduces bases whose reduced vectors are long themselves and lifted
+  NTRU-like bases. Where that fails, and where the final reduction runs out of precision, as for
+  a basis of small entries times a unimodular matrix with large ones, a basis that fits in 64
+  bits gets the same steps at full scale, on $`(\mathbf{B} \mid \mathbf{I})`$, for as long as
+  they make its largest entry smaller, and then narrower columns. A reduction takes at most 1000
+  lifting steps.
+
+The products with large entries split them into balanced 62-bit digits and run as the exact
+products above, one per digit. `--lift` lifts from the start, and `--lift-bits` sets the width,
+by default $`\min(43 - \lceil \lg n \rceil, b_n - 4)`$ for $`n`$ vectors, at least 12, where
+$`b_n`$ is about the largest modulus of a q-ary basis that the 64-bit reduction handles (54 bits
+at $`n \le 16`$ down to 30 from $`n = 1024`$ on).
+
 ## Options
 
 | Option | Default | Meaning |
@@ -92,8 +186,11 @@ columns and $`(v_j - \sum_i v_i a_{ij}) / q`$ at the q-columns.
 | `--log FILE` | none | one CSV line per iteration: iteration, wall time, root Hermite factor, slope, potential |
 | `-v`, `--verbose` | off | the number of iterations and the time of each step, as JSON on standard error |
 | `-p`, `--profile` | off | the profile $`(\lg \lVert\mathbf{b}_i^*\rVert)_i`$ of the output, its slope and root Hermite factor, as JSON on standard error |
+| `--lift` | off | reduce by lifting from the start (see [Entries of any size](#entries-of-any-size)) |
+| `--lift-bits` | 0 | the width of the scaled columns of lifting, at most 62, or 0 to choose it from the dimension |
 
-The library takes the same parameters in `latred::lll::Params`. `reduce_with` also calls a
+The library takes the same parameters in `latred::lll::Params`, with `Params::lift` for when to
+lift (`Lift::Auto`, `Always` or `Never`). `reduce_with` and `reduce_big_with` also call a
 function after every iteration with the current profile.
 
 ## Guarantees and errors
@@ -104,15 +201,16 @@ $`\mathbf{U}`$ is unimodular. The integer matrix products run as double-precisio
 which are faster, and stay exact: the right factor is split into digits small enough that every
 partial sum is an integer below $`2^{53}`$, and the digit products are recombined in 128-bit
 integers. The library computes $`\mathbf{U}`$ only when `Params::transform` is set, which is the
-default, and `latred lll` only with `--transform`. The LLL conditions are established in double precision. They are
-not proved, and `latred verify` checks them independently, exactly or in double-double
-arithmetic (see [verification.md](verification.md)).
+default, and `latred lll` only with `--transform`. The LLL conditions are established in double
+precision, or double-double where the estimate of its rounding errors asks for it. They are not
+proved, and `latred verify` checks them independently, exactly or in double-double arithmetic
+(see [verification.md](verification.md)).
 
 | Error | When |
 |---|---|
 | `NotFullRank` | the rows are linearly dependent, or there are more rows than columns |
-| `Overflow` | an integer of the basis or of $`\mathbf{U}`$ does not fit in 64 bits |
-| `Precision` | double precision does not suffice: a non-finite value, a rounding coefficient above $`2^{53}`$, no decrease of the potential for 4 iterations, a segment whose reduction does not terminate, rows that are independent but too close to dependent, or no result within the iteration limit |
+| `Overflow` | an integer of the reduction does not fit in 128 bits, or, for `reduce`, an entry of the output in 64 bits |
+| `Precision` | the precision does not suffice, in every attempt: a non-finite value, a rounding coefficient above $`2^{53}`$ ($`2^{62}`$ in 128-bit integers), no decrease of the potential for 4 iterations, a segment whose reduction does not terminate, rows that are independent but too close to dependent, a final check that double-double cannot decide, or no result within the iteration limit |
 | `Shape` | a parameter out of range |
 
 A basis whose Gram–Schmidt norms look zero in double precision is either dependent or beyond
@@ -185,14 +283,34 @@ attempt. A segment size given explicitly is used as it is.
 
 ## Issues found
 
+- **The estimate of the R-factor's rounding errors missed the cross terms.** The final check of
+  0.2.1 estimated them by $`16 n \varepsilon \lVert\mathbf{b}_i\rVert / R_{ii}`$, column by
+  column. An entry $`R_{ij}`$ moves with the length of the later vector $`\mathbf{b}_j`$, so
+  $`\mu_{ji}`$ moves by up to $`16 n \varepsilon \lVert\mathbf{b}_j\rVert / R_{ii}`$, far more
+  when a later vector is much longer than an earlier Gram–Schmidt vector. After the reduction of
+  NTRU-like bases with large moduli, the short vectors come first, with Gram–Schmidt norms near
+  $`2^5`$, and long ones after, near $`2^{57}`$. A development version of latred returned such
+  bases of dimension 128 and 256 with 62-bit moduli as reduced, with $`|\mu_{ij}|`$ up to 1.39
+  and 16.8. The estimate now takes the smallest $`R_{ii}`$ up to $`j`$ (see
+  [Precision and integer width](#precision-and-integer-width)). 0.2.1 has the same estimate, but its
+  64-bit reduction did not reach such bases: on 309 NTRU-like, knapsack and uniform bases from
+  fplll's `latticegen`, of dimension 32 to 512 with entries of 20 to 62 bits, it returned 169
+  bases, all $`\delta`$-LLL-reduced (123 checked exactly, the others in double-double), and
+  failed with errors on the others.
+- **Lifting a q-ary basis loses its structure.** Lifting q-ary bases of dimension 512 to 2048 with
+  42- to 62-bit moduli failed with `Precision` errors within seconds. After the first lifting
+  step the basis is no longer q-ary, and the Gram–Schmidt norms of a reduced q-ary basis of these
+  dimensions span more bits than double precision tells apart from zero. `reduce_big` therefore
+  reduces q-ary bases in 128-bit integers and lifts the others.
 - **The final check could decide on an inaccurate R-factor.** Up to 0.2.0, it checked the
   conditions on an R-factor computed in double precision, whose rounding errors in column $`i`$
-  are of order $`16 n \varepsilon \lVert\mathbf{b}_i\rVert`$, without bounding them. For bases
+  are of order $`16 n \varepsilon \lVert\mathbf{b}_i\rVert`$, without estimating them. For bases
   whose vectors are far longer than their Gram–Schmidt norms, those errors exceed the margins of
   the conditions. A development version of latred that reduces q-ary bases with larger moduli
   returned such a basis of dimension 1024 with a 42-bit modulus as reduced, with
-  $`|\mu_{ij}|`$ up to 0.5187 and a Lovász ratio of 0.9874. Since 0.2.1 the final check bounds
-  those errors and computes the R-factor in double-double precision when they may exceed
+  $`|\mu_{ij}|`$ up to 0.5187 and a Lovász ratio of 0.9874, which FLINT's exact check confirmed
+  is not $`\delta`$-LLL-reduced. Since 0.2.1 the final check estimates those errors and computes
+  the R-factor in double-double precision when they may exceed
   $`2^{-20}`$ of a diagonal entry. latred 0.2.0 rejects such bases at the start, with its rank
   check, and on 357 q-ary bases near its limits it returned no wrong output.
 - **The recursive size reduction's R-factor can drift from its transformation.** The size
@@ -243,10 +361,54 @@ attempt. A segment size given explicitly is used as it is.
 
 ## Limitations
 
-- **Double precision.** The R-factor and the global steps use doubles, as in BLASter, which
-  bounds the lattices latred can reduce. [DPS25, Sec. 5.4] maps this region for q-ary lattices.
-  Outside it, latred returns a `Precision` or `Overflow` error rather than a wrong result.
-- **64-bit integers.** Basis entries, and those of $`\mathbf{U}`$, must fit in 64 bits.
+- **Double precision.** The R-factor and the global steps use doubles, with double-double only
+  where the fallbacks above use it, which bounds the lattices latred can reduce. [DPS25, Sec. 5.4]
+  maps this region for BLASter on q-ary lattices. Outside it, latred returns a `Precision` or
+  `Overflow` error rather than a wrong result.
+- **The final check is not a proof.** Its estimate of the R-factor's rounding errors (see
+  [Precision and integer width](#precision-and-integer-width)) can be far too small on
+  size-reduced bases, which are badly conditioned [DPS25, Sec. 2.2]: for latred's output of
+  dimension 1024 with a 60-bit modulus, two double-double decompositions, one with the coordinates
+  reversed, differed by 2.0 of a diagonal entry, where the estimate is about $`10^{-8}`$. The
+  final check decides on a Seysen-reduced basis, except with `--global size`
+  (`GlobalStep::SizeReduction`), where the basis is size-reduced. There, R-factors that final
+  checks accepted as accurate were off by up to $`2.9 \cdot 10^{-3}`$ of a diagonal entry against
+  an estimate of $`5.3 \cdot 10^{-7}`$ in double precision, and by $`2.3 \cdot 10^{-3}`$ against
+  $`3.9 \cdot 10^{-8}`$ in double-double (q-ary bases of dimension 512 with 50- and 60-bit
+  moduli), and by $`4 \cdot 10^{-4}`$ against $`5 \cdot 10^{-8}`$ on an NTRU-like basis of
+  dimension 256 with a 62-bit modulus. Of eleven bases tried with `--global size`, seven gave
+  $`\delta`$-LLL-reduced outputs, three failed with errors and one did not finish within 30
+  minutes, but errors of that size can let a basis through that is not reduced. The check
+  also adds the estimated error to the $`|\mu_{ij}|`$ but not to the Lovász ratios, which
+  `latred verify` holds to $`\delta`$ within a relative $`10^{-9}`$: an output whose Lovász ratio
+  is within the R-factor's error of $`\delta`$ could fall short of it. None has been seen, but
+  they come close: the smallest Lovász ratio of the 1168 outputs verified in the runs over S3,
+  S3X and S4 was 0.9900009 for $`\delta = 0.99`$, while the final check accepts double-precision
+  R-factors whose estimated error is up to $`2^{-20} \approx 9.5 \cdot 10^{-7}`$.
+- **Integer width.** The reduction itself runs in 64-bit or 128-bit integers. `reduce_big` takes
+  entries of any size, but a basis whose reduced vectors have entries beyond about $`2^{124}`$,
+  such as an NTRU-like basis with a 128-bit modulus, fails. `reduce` returns 64-bit entries only.
+- **Large coefficients.** The global steps keep their transformation in 64-bit integers, with
+  rounding coefficients up to $`2^{62}`$ in 128-bit reductions. NTRU-like bases of dimension 512
+  with 62-bit moduli need larger ones, with Seysen's reduction and with size reduction alike, and
+  fail with a `Precision` error. More precision does not help: in a development version that
+  computes Seysen's step in double-double, the coefficients on three such bases still reached
+  $`2^{62.7}`$, $`2^{64.0}`$ and $`2^{65.1}`$.
+- **Larger moduli in higher dimensions.** The segment reductions and Seysen's step compute in
+  double precision even when the R-factor comes from a double-double QR decomposition. q-ary
+  bases of dimension 1024 were reduced up to 60-bit moduli. At 61 and 62 bits the iterations
+  stopped making progress. At 63 and 64 bits the reduction got to the final check, whose estimate
+  of the rounding errors of a double-double R-factor exceeded its tolerance of $`2^{-20}`$ of a
+  diagonal entry. A development version that computes Seysen's step in double-double got no
+  further: 61 bits still stalled, and 62 bits failed at the final check too. latred 0.2.1 reduced
+  them up to 31 bits. q-ary bases of dimension 2048 were reduced up to 54-bit moduli, the largest
+  tried, and by 0.2.1 up to 32 bits.
+- **Lifting.** A lifting step shortens the scaled columns by about $`k/2 - \lg n`$ bits for a width
+  of $`k`$ bits, so it gains less as the dimension grows. Scrambled bases of dimension 256 with
+  128-bit entries needed the fallbacks described above, and larger ones have not been tried.
+  q-ary bases with moduli of up to 120 bits are not lifted (see [Issues found](#issues-found)).
+  Larger moduli are, which failed from dimension 512 on when tried on q-ary bases with 42- to
+  62-bit moduli.
 - **The transformation**, when requested and the basis is not q-ary, costs as much as updating the
   basis when the basis is square.
 
@@ -264,3 +426,6 @@ CRYPTO 2021. https://doi.org/10.1007/978-3-030-84245-1_26
 
 [Sey93] M. Seysen. Simultaneous Reduction of a Lattice Basis and its Reciprocal Basis.
 Combinatorica 13(3), 1993. https://doi.org/10.1007/BF01202355
+
+[SMSV14] Saruchi, I. Morel, D. Stehlé, G. Villard. LLL Reducing with the Most Significant Bits.
+ISSAC 2014, pages 367–374. https://doi.org/10.1145/2608628.2608645

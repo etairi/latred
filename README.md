@@ -8,24 +8,35 @@ latred starts from BLASter [DPS25], a proof of concept by Ducas, Pulles and Stev
 combines segmented LLL in the style of Neumaier and Stehlé [NS16], parallel reduction of disjoint
 segments and Seysen's reduction [Sey93] as proposed by Kirchner, Espitau and Fouque [KEF21], and
 dense linear algebra for the global steps. On q-ary lattices that machine precision can handle,
-[DPS25] reports BLASter more than 10× faster than flatter [RH23] and 100× faster than fplll
-[fplll] in dimensions 256 to 1024. On the q-ary instance sets of [DPS25], extended to dimension
-2048 and measured on one shared 128-core AMD EPYC server, latred's LLL with 8 threads was 3.0× to
+[DPS25] reports BLASter more than 10× faster than flatter [RH23] and 100× faster than fplll [fplll]
+in dimensions 256 to 1024. On the q-ary instance sets of [DPS25], extended to dimension 2048 and
+measured on one shared 128-core AMD EPYC server, the LLL of latred 0.2.0 with 8 threads was 3.0× to
 60× faster than BLASter with 8 threads at every dimension from 48 to 2048, and 20× to 236× faster
 than flatter with 8 threads up to 1024. Its deep-LLL was 2.8× to 57× faster than BLASter's up to
 1024. On one thread, latred's LLL was faster than fplll at every dimension up to 1024, the largest
-that fplll has finished, by 9,500× at 1024. The tables are in
+that fplll has finished, by 9,500× at 1024. Since 0.2.1, a check of rounding errors at the end makes
+latred slower on some of these bases: by 13% to 15% on the bases of dimension 512 and 1024 that were
+compared. The development version also reduces q-ary bases with moduli of up to 64 bits at every
+dimension up to 512, where BLASter's region ends between 54 bits (dimension 16) and 32 bits
+(dimension 512), up to 60 bits at dimension 1024 and 54 bits, the largest tried, at dimension 2048,
+and bases with entries of any size, such as knapsack bases with 512-bit entries.
+The tables are in
 [docs/performance.md](https://github.com/etairi/latred/blob/main/docs/performance.md).
 
 ## Features
 
 - **LLL and deep-LLL reduction** (`latred lll`, module `lll`) with the segmented algorithm of
   BLASter [DPS25] on multiple threads. It returns a δ-LLL-reduced basis and the unimodular
-  transformation that produced it, or an error when double precision or 64-bit integers do not
-  suffice. Every integer operation is exact and checked for overflow. The algorithm, its options
-  and its differences from BLASter are described in [docs/reduction.md](https://github.com/etairi/latred/blob/main/docs/reduction.md).
-- **Bases in fplll's text format**, which fplll, NTL and flatter also read and write, with 64-bit
-  integer entries. Windows line endings and UTF-16 files with a byte order mark are read too.
+  transformation that produced it. Where 64-bit integers or double precision do not suffice, it
+  repeats the reduction with 128-bit integers, with double-double R-factors, and by lifting, and
+  returns an error when none of these suffices. Every integer operation is exact and checked for
+  overflow. The algorithm, its options and its differences from BLASter are described in
+  [docs/reduction.md](https://github.com/etairi/latred/blob/main/docs/reduction.md).
+- **Entries of any size** (`lll::reduce_big`, `BigMatrix`): q-ary bases with moduli of up to 120
+  bits are reduced in 128-bit integers, and other bases by lifting, with their most significant
+  bits first [SMSV14], such as knapsack bases with 512-bit entries.
+- **Bases in fplll's text format**, which fplll, NTL and flatter also read and write, with entries
+  of any size. Windows line endings and UTF-16 files with a byte order mark are read too.
 - **An independent verifier of reduction results** (`latred verify`, module `verify`). It checks
   that an output basis generates the same lattice as the input, with the transformation when the
   reduction returns one, and otherwise for q-ary inputs by reconstructing it. It also reports how
@@ -47,9 +58,17 @@ latred is tested on Linux, macOS and Windows, with Rust 1.88 and later.
 
 ### Limitations
 
-- The reduction computes Gram–Schmidt data in double precision, as BLASter does, which limits
-  the lattices it can reduce [DPS25, Sec. 5.4]. Beyond that limit it returns an error.
-- Basis entries must fit in 64 bits, and so must those of the transformation.
+- The reduction computes Gram–Schmidt data in double precision, as BLASter does, with
+  double-double only in its fallbacks, which limits the lattices it can reduce [DPS25, Sec. 5.4].
+  Beyond that limit it returns an error.
+- The reduction itself runs in 64-bit or 128-bit integers: a basis whose reduced vectors have
+  entries beyond about 2¹²⁴, such as an NTRU-like basis with a 128-bit modulus, fails, and so do
+  NTRU-like bases of dimension 512 with 62-bit moduli, whose global steps need coefficients
+  beyond 2⁶².
+- The final check of the LLL conditions rests on an estimate of the rounding errors, not on a
+  proof, and with `--global size` that estimate can be far too small. `latred verify` and FLINT
+  check outputs independently: [docs/reduction.md](https://github.com/etairi/latred/blob/main/docs/reduction.md#limitations)
+  gives the measurements.
 - The verifier's lattice check is randomized, and its LLL check is exact only up to rank 64 by
   default. [docs/verification.md](https://github.com/etairi/latred/blob/main/docs/verification.md#limitations) gives the details.
 
@@ -84,6 +103,16 @@ use latred::lll::{Params, reduce};
 let b = latred::io::read_matrix_file("in.lat")?;
 let red = reduce(&b, &Params::default())?;
 // red.basis is δ-LLL-reduced, and red.basis = red.transform · b.
+assert_eq!(red.transform.mul(&b)?, red.basis);
+```
+
+And for entries of any size:
+
+```rust
+use latred::lll::{Params, reduce_big};
+
+let b = latred::io::read_basis_file("knapsack.lat")?.into_big();
+let red = reduce_big(&b, &Params::default())?;
 assert_eq!(red.transform.mul(&b)?, red.basis);
 ```
 
@@ -132,3 +161,6 @@ https://doi.org/10.1145/2930889.2930917
 
 [Sey93] M. Seysen. Simultaneous Reduction of a Lattice Basis and its Reciprocal Basis.
 Combinatorica 13(3), 1993. https://doi.org/10.1007/BF01202355
+
+[SMSV14] Saruchi, I. Morel, D. Stehlé, G. Villard. LLL Reducing with the Most Significant Bits.
+ISSAC 2014, pages 367–374. https://doi.org/10.1145/2608628.2608645

@@ -20,9 +20,9 @@ ignores. [performance.md](performance.md) gives the results of these scripts for
 
 ## Instance sets
 
-All sets hold q-ary bases from `latticegen -randseed s q n n/2 q q`, for the seeds
-$`s = 0, \dots, 9`$, kept as `latticegen` writes them, with the $`n/2`$ vectors $`q\,\mathbf{e}_j`$
-last.
+The sets S1 to S3X hold q-ary bases from `latticegen -randseed s q n n/2 q q`, kept as
+`latticegen` writes them, with the $`n/2`$ vectors $`q\,\mathbf{e}_j`$ last, for the seeds
+$`s = 0, \dots, 9`$ (S3 and S3X: as many as a run asks for, generated on demand).
 
 | set | dimensions $`n`$ | modulus $`q`$ |
 |---|---|---|
@@ -30,6 +30,21 @@ last.
 | S2 [DPS25, Sec. 5.3] | 128, 256, 512, 1024 | 631, 829561, 968665207, 968665207 |
 | S2X, S2 extended | 2048 | 968665207 |
 | S2Y | 2048 | 4563402761, a prime above $`2^{32}`$ |
+| S3, as [DPS25, Sec. 5.4] | 16, 32, …, 512 | the largest prime below $`2^b`$, $`b = 10, \dots, 64`$ |
+| S3X, S3 extended | 1024, 2048 | the largest prime below $`2^b`$, $`b = 10, \dots, 64`$ |
+
+S4 holds other families, from `latticegen` and from scrambling, generated on demand as well,
+with a family key such as `knapsack62` in place of $`q`$ in the file names:
+
+| family | `latticegen` | dimensions $`n`$ | entries |
+|---|---|---|---|
+| knapsack | `r n b`, $`n \times (n + 1)`$ | 64, 128, 256 | $`b`$ = 32, 62, 128 and 512 bits |
+| uniform | `u n b` | 64, 128, 256 | $`b`$ = 32, 62 and 100 bits |
+| NTRU-like | `n n/2 b b`, a random modulus of $`b`$ bits | 128, 256, 512 | $`b`$ = 32, 62 and 128 bits |
+| scrambled | `u n 16` times a random unimodular matrix (`scramble` in `tools/bench/common.py`) | 64, 128, 256 | $`b`$ = 64 and 128 bits |
+
+`--bits` restricts a run to bit lengths of $`q`$ or $`b`$, such as `--bits 30-40`, and `--families`
+to families of S4, such as `--families knapsack,ntru`.
 
 flatter returns the bases of S2X unchanged, as described in
 [performance.md](performance.md#notes). S2Y has a modulus large enough for flatter to reduce its
@@ -56,7 +71,8 @@ The tools run with their defaults:
   `--threads`. The runs of [DPS25] used one BLAS thread.
 - latred: `latred lll FILE -o OUT -j THREADS -v`, which uses Seysen's reduction, segments of 64
   to 128 vectors chosen from the dimension and a final size reduction, see
-  [reduction.md](reduction.md).
+  [reduction.md](reduction.md). The binary is the tree's release build, or the one that the
+  environment variable `LATRED_BIN` names.
 
 `--depth D` runs BLASter or latred with deep insertions of depth $`D`$. `--extra` passes more
 options to them, for example `--extra="--global size"` for latred, and `--tag` names such a
@@ -75,19 +91,21 @@ Each instance ends with one of these statuses:
 
 | status | meaning |
 |---|---|
-| `ok` | the output is verified to generate the lattice of the input |
+| `ok` | the output is verified to generate the lattice of the input: by `latred verify` for q-ary inputs, and by FLINT for the others when `tools/crosscheck/build.sh` has built `xcheck` |
 | `unverified` | the lattice check failed or was not possible |
 | `bad-output` | `latred verify` could not process the output: malformed, of the wrong shape, or with linearly dependent rows |
 | `error` | the tool failed or wrote no output |
 | `timeout` | the tool was stopped at the time limit |
 
 The LLL conditions of every verified output are recorded as well, with $`\delta = 0.99`$ and
-$`\eta = 0.51`$, as described in [verification.md](verification.md).
+$`\eta = 0.51`$, as described in [verification.md](verification.md), with `lll_certain` for
+whether the verifier could decide them (empty with verifiers from before that field).
 
 `python3 tools/bench/summarize.py bench/results/*.csv` prints a Markdown table with one row per
-machine, set, dimension, tool, variant (such as `--depth 4`) and thread counts. It gives the number of verified outputs, the
-mean and standard deviation of their wall time and slope, their mean root Hermite factor, and
-how many of them are LLL-reduced and weakly reduced.
+machine, set, dimension, modulus or family, tool, variant (such as `--depth 4`) and thread
+counts. It gives the number of verified outputs, the mean and standard deviation of their wall
+time and slope, their mean root Hermite factor, and how many of them are LLL-reduced and weakly
+reduced.
 
 ## Issues found while building the tools
 

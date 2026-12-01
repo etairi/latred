@@ -92,8 +92,20 @@ Lovász' condition at $`k`$ becomes $`\delta\, d_{k-1}^2 \le d_k d_{k-2} + \lamb
 $`d_0 = 1`$, and the thresholds are compared as exact fractions. Above that rank, the conditions
 are evaluated on a Householder QR decomposition in double-double arithmetic, about 106 bits.
 
+The double-double decomposition is repeated with the coordinates in the reverse order, which
+gives the same R-factor in exact arithmetic but other rounding errors. Their largest difference,
+relative to the diagonal entry of its row, is the report's error estimate (`error`), about the
+error of the $`\mu_{ij}`$. The report is `certain` when `max_mu` is further than `error` from
+$`\eta + t`$ and `min_lovasz` further than six times `error` from $`\delta (1 - t)`$, which bounds
+the error of a Lovász ratio of about 1. The exact check is always certain. This is an estimate,
+not a proof: two decompositions can share an error. On the outputs that FLINT had certified, it
+gave $`2 \cdot 10^{-9}`$ for a q-ary basis of dimension 1024 with a 30-bit modulus, $`6 \cdot
+10^{-13}`$ at dimension 512 with a 63-bit modulus, and 0.37 at dimension 1024 with a 52-bit
+modulus, where the double-double check had reported violations.
+
 The report gives the largest $`|\mu_{ij}|`$ (`max_mu`), the smallest Lovász ratio
-(`min_lovasz`) and its index $`k`$ (`lovasz_index`), and the three verdicts. Some reductions can
+(`min_lovasz`) and its index $`k`$ (`lovasz_index`), the three verdicts, `exact`, `error` and
+`certain`. Some reductions can
 return bases that are weakly reduced without being size-reduced in this sense, such as those that
 use Seysen's reduction [Sey93, KEF21] in place of the classical size reduction. `--require`
 chooses what the exit status asks for:
@@ -101,8 +113,8 @@ chooses what the exit status asks for:
 | `--require` | exit status 0 when |
 |---|---|
 | `lattice` (default) | the lattice check passes |
-| `weak` | the lattice check passes and the output is weakly reduced |
-| `lll` | the lattice check passes and the output is $`\delta`$-LLL-reduced |
+| `weak` | the lattice check passes and the output is certainly weakly reduced |
+| `lll` | the lattice check passes and the output is certainly $`\delta`$-LLL-reduced |
 
 Otherwise the exit status is 1, also when the lattice check is unknown. It is 2 on a usage error
 or an input that cannot be processed, such as a malformed file, bases of different shapes or
@@ -165,16 +177,29 @@ certified all 180 of their bases. The CI runs `families` with 20 to 120 vectors 
   the double-double computation of a threshold can be reported either way. A larger
   `--exact-up-to` gives an exact answer, at the cost of $`O(n^3)`$ operations on integers of
   $`O(n \log \|\mathbf{B}'\|)`$ bits, for the largest norm $`\|\mathbf{B}'\|`$ of a row.
-- **Only q-ary inputs can be checked without the transformation.**
-- **64-bit integers.** The entries of the bases and of a given $`\mathbf{U}`$ must fit in 64
-  bits. So must those of a reconstructed $`\mathbf{U}`$: if one does not, the lattice check
-  fails, although the lattice may be the same.
+- **Badly conditioned bases defeat the double-double check.** A size-reduced basis has a badly
+  conditioned R-factor [DPS25, Sec. 2.2], and for q-ary bases of dimension 1024 with moduli of
+  52 to 60 bits, the double-double QR decomposition of latred's outputs was far off: it reported
+  Lovász ratios down to 0.08 and $`|\mu_{ij}|`$ up to 2.5, and a determinant $`2^{0.42}`$ times
+  too large, for outputs that FLINT certified as reduced at 128-bit precision (see
+  [Checking with other libraries](#checking-with-other-libraries)). Since the error estimate
+  above, such reports are uncertain rather than false negatives, but an uncertain report decides
+  nothing: the FLINT certificate is the one to rely on for such bases. Close to a threshold, the
+  check is uncertain too: at dimension 1024 with a 48-bit modulus, a Lovász ratio 0.0001 above
+  its bound with an error estimate of 0.002.
+- **Only q-ary inputs can be checked without the transformation**, for entries beyond 64 bits
+  only with the transformation.
+- **Integer width.** A reconstructed $`\mathbf{U}`$ must fit in 64 bits: if one does not, the
+  lattice check fails, although the lattice may be the same.
 - **Full rank.** The rows of both bases must be linearly independent.
 
 ## References
 
 [Coh93] H. Cohen. A Course in Computational Algebraic Number Theory. Graduate Texts in Mathematics
 138, Springer, 1993.
+
+[DPS25] L. Ducas, L. N. Pulles, M. Stevens. Towards a Modern LLL Implementation. ASIACRYPT 2025.
+https://eprint.iacr.org/2025/774
 
 [FLINT] The FLINT team. FLINT: Fast Library for Number Theory, version 3. https://flintlib.org
 
