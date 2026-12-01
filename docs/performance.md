@@ -199,24 +199,26 @@ FLINT certified all of latred's. BLASter reads only 64-bit entries.
 
 | family | b | latred, unreleased | BLASter | flatter | fplll |
 |---|---|---|---|---|---|
-| knapsack | 32 | 0.013 s | 0.586 s (45×) | 0.401 s (31×) | 0.065 s (5.0×) |
-| knapsack | 62 | 0.114 s | fails | 0.534 s (4.7×) | 0.090 s (0.79×) |
-| knapsack | 128 | 0.123 s | – | 0.790 s (6.4×) | 0.174 s (1.4×) |
-| knapsack | 512 | 0.472 s | – | 3.91 s (8.3×) | 2.00 s (4.2×) |
-| uniform | 32 | 0.017 s | 0.598 s (36×) | 0.203 s (12×) | 0.093 s (5.6×) |
-| uniform | 62 | 0.149 s | fails | 0.211 s (1.4×) | 0.110 s (0.74×) |
-| uniform | 100 | 0.114 s | – | 0.206 s (1.8×) | 0.129 s (1.1×) |
+| knapsack | 32 | 0.012 s | 0.586 s (51×) | 0.401 s (35×) | 0.065 s (5.6×) |
+| knapsack | 62 | 0.108 s | fails | 0.534 s (4.9×) | 0.090 s (0.83×) |
+| knapsack | 128 | 0.120 s | – | 0.790 s (6.6×) | 0.174 s (1.5×) |
+| knapsack | 512 | 0.487 s | – | 3.91 s (8.0×) | 2.00 s (4.1×) |
+| uniform | 32 | 0.016 s | 0.598 s (38×) | 0.203 s (13×) | 0.093 s (5.9×) |
+| uniform | 62 | 0.157 s | fails | 0.211 s (1.3×) | 0.110 s (0.70×) |
+| uniform | 100 | 0.112 s | – | 0.206 s (1.8×) | 0.129 s (1.2×) |
 | NTRU-like | 32 | 0.216 s | 0.936 s (4.3×) | 4.97 s (23×) | 3.07 s (14×) |
-| NTRU-like | 62 | 1.36 s | fails | 7.05 s (5.2×) | 29.4 s (22×) |
+| NTRU-like | 62 | 0.837 s | fails | 7.05 s (8.4×) | 29.4 s (35×) |
 | NTRU-like | 128 | fails | – | 9.15 s | 122 s |
-| scrambled | 64 | 0.140 s | – | 1.14 s (8.1×) | 0.543 s (3.9×) |
-| scrambled | 128 | 0.860 s | – | 8.47 s (9.9×) | 84.0 s (98×) |
+| scrambled | 64 | 0.139 s | – | 1.14 s (8.2×) | 0.543 s (3.9×) |
+| scrambled | 128 | 0.726 s | – | 8.47 s (12×) | 84.0 s (116×) |
 
 latred fails on the NTRU-like bases with 128-bit moduli, whose reduced vectors need entries
-beyond its 128-bit integers, and, at dimension 512, on those with 62-bit moduli (see
-[reduction.md](reduction.md#limitations)). fplll reduced the 62-bit knapsack and uniform bases
-of this dimension faster: latred's first attempt on them, in 64-bit integers without lifting,
-fails before the lifting succeeds.
+beyond its 128-bit integers (see [reduction.md](reduction.md#limitations)). At dimension 512, it
+reduced the NTRU-like bases with 62-bit moduli in 74.5 s on average with 4 threads, and FLINT
+certified the three outputs. flatter took 464 s with 8 threads, and its outputs generate the
+lattice but are not δ-LLL-reduced. fplll reduced the 62-bit knapsack and uniform bases of
+dimension 128 faster: latred's first attempt on them, in 64-bit integers without lifting, fails
+before the lifting succeeds.
 
 ## Notes
 
