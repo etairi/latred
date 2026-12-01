@@ -115,8 +115,8 @@ fn auto_segment(n: usize) -> usize {
 /// The size-reduction bound that the final check accepts, $`\eta = 0.51`$ as in fplll.
 const ETA: f64 = 0.51;
 
-/// The largest relative rounding error, as [`qr::error_bound`] bounds it, of the R-factor that
-/// the final check decides on before it is computed in double-double instead, $`2^{-20}`$.
+/// The largest relative rounding error, as [`qr::error_bound`] estimates it, of the R-factor
+/// that the final check decides on before it is computed in double-double instead, $`2^{-20}`$.
 const FINAL_TOLERANCE: f64 = 9.5367431640625e-7;
 
 /// The ratio of the unit roundoffs of double-double and double precision, $`2^{-52}`$, by which
@@ -985,6 +985,11 @@ impl<'p, I: Int> Driver<'p, I> {
     /// coordinate (see [`reduce_head`](Self::reduce_head)). Neither changes the Gram–Schmidt
     /// vectors after the head, since those are orthogonal to the head's.
     fn global_step(&mut self) -> Result<()> {
+        self.global_step_with(self.p.global_step)
+    }
+
+    /// The global step with the reduction `kind`, which the final check sets to Seysen's.
+    fn global_step_with(&mut self, kind: GlobalStep) -> Result<()> {
         let (n, h) = (self.n, self.head);
         if self.block_ranges.0 != n - h {
             self.block_ranges = (n - h, global::reduction_ranges(n - h));
@@ -995,14 +1000,13 @@ impl<'p, I: Int> Driver<'p, I> {
             block_ranges,
             par,
             timings,
-            p,
             ..
         } = self;
         let block = r.as_mut().submatrix_mut(h, h, n - h, n - h);
         // Entry (i, j) of the block's transformation is entry (h + i, h + j) of W.
         let wb = &mut w[h * n + h..];
         let bound = Self::coefficient_bound();
-        timed(&mut timings.global, || match p.global_step {
+        timed(&mut timings.global, || match kind {
             GlobalStep::Seysen => global::seysen(block, wb, n, &block_ranges.1, *par, bound),
             GlobalStep::SizeReduction => {
                 global::size_reduce(block, wb, n, &block_ranges.1, *par, bound)
@@ -1118,7 +1122,8 @@ impl<'p, I: Int> Driver<'p, I> {
     }
 
     /// Size-reduces the basis, which Seysen's reduction left weakly reduced, and returns whether
-    /// it is then $`\delta`$-LLL-reduced. If not, the basis stays as it was.
+    /// it is then $`\delta`$-LLL-reduced. If not, the basis stays as it was, up to the Seysen step
+    /// below.
     ///
     /// The conditions are checked on the size-reduced R-factor as the size reduction computes it
     /// from a fresh, accurate one, not on a new QR decomposition: size reduction makes the
@@ -1127,44 +1132,74 @@ impl<'p, I: Int> Driver<'p, I> {
     /// confirm the conditions (on one basis of dimension 512 its $`|\mu_{ij}|`$ were off by up to
     /// 1.7). The size reduction runs column by column ([`global::size_reduce_columns`]), so that
     /// its R-factor stays consistent with its transformation; the recursive one let them drift
-    /// apart by 0.045 in some $`\mu_{ij}`$ on a basis of dimension 2048. The bound on the
-    /// $`|\mu_{ij}|`$ must hold with that size reduction's rounding error added.
+    /// apart by 0.045 in some $`\mu_{ij}`$ on a basis of dimension 2048.
+    ///
+    /// The R-factor is computed in double precision, or in double-double when
+    /// [`qr::error_bound`] estimates its errors above [`FINAL_TOLERANCE`]. Both conditions allow
+    /// for that error, as the size reduction carries it ([`global::size_reduce_columns`]): the
+    /// bound on the $`|\mu_{ij}|`$ must hold with it added, and a Lovász ratio closer to
+    /// $`\delta`$ than its error could fall on either side, so the check is repeated in
+    /// double-double, where a ratio that close is decided as computed. With size reduction as
+    /// the global step, the basis is size-reduced here, where the estimate can be far too small,
+    /// so a Seysen step comes first.
     fn final_step(&mut self) -> Result<bool> {
         let t = Instant::now();
         let res = (|| {
-            let (n, h) = (self.n, self.head);
-            self.qr.r_factor_skip(&self.basis, h, &mut self.r)?;
-            // The checks below decide on this R-factor, so it must be accurate: when its rounding
-            // errors may reach 2^-20 of a diagonal entry of their row, it is computed in
-            // double-double, whose rounding errors are 2^-52 times smaller.
-            let mut r_err = qr::error_bound(&self.basis, n, self.d, h, &self.r);
-            if r_err > FINAL_TOLERANCE {
-                qr::r_factor_dd(&self.basis, n, self.d, h, &mut self.r)?;
-                r_err = qr::error_bound(&self.basis, n, self.d, h, &self.r) * DD_RATIO;
-                if r_err > FINAL_TOLERANCE {
-                    return Err(Error::Precision(format!(
-                        "the final check needs more than double-double precision: the R-factor \
-                         may be off by {r_err:.1e} of a diagonal entry"
-                    )));
+            let (n, d, h) = (self.n, self.d, self.head);
+            if self.p.global_step == GlobalStep::SizeReduction {
+                self.global_step_with(GlobalStep::Seysen)?;
+            }
+            for dd in [false, true] {
+                // The R-factor and the estimate of its rounding errors.
+                let r_err = if dd {
+                    qr::r_factor_dd(&self.basis, n, d, h, &mut self.r)?;
+                    let e = qr::error_bound(&self.basis, n, d, h, &self.r) * DD_RATIO;
+                    if e > FINAL_TOLERANCE {
+                        return Err(Error::Precision(format!(
+                            "the final check needs more than double-double precision: the \
+                             R-factor may be off by {e:.1e} of a diagonal entry"
+                        )));
+                    }
+                    e
+                } else {
+                    self.qr.r_factor_skip(&self.basis, h, &mut self.r)?;
+                    let e = qr::error_bound(&self.basis, n, d, h, &self.r);
+                    if e > FINAL_TOLERANCE {
+                        continue;
+                    }
+                    e
+                };
+                // The trailing block, then the head as in the global step: the coordinates of
+                // the vectors after the head, reduced modulo its entries, give |mu_ji| <= 1/2
+                // against it.
+                let err = global::size_reduce_columns(
+                    self.r.as_mut().submatrix_mut(h, h, n - h, n - h),
+                    &mut self.w[h * n + h..],
+                    n,
+                    Self::coefficient_bound(),
+                    r_err,
+                )?;
+                let mu = global::max_mu(self.r.as_ref().submatrix(h, h, n - h, n - h));
+                let margin = global::lovasz_margin(self.r.as_ref(), self.p.delta);
+                // A Lovász ratio moves by up to about err + 4 r_err with these errors; twice that
+                // is the band in which the check is repeated in double-double.
+                let band = 2.0 * err + 8.0 * r_err;
+                if mu - err > ETA || margin < -band {
+                    return Ok(false);
                 }
+                if mu + err > ETA || margin < band {
+                    if !dd {
+                        continue;
+                    }
+                    if mu + err > ETA || margin < 0.0 {
+                        return Ok(false);
+                    }
+                }
+                self.apply_w(h, n)?;
+                self.reduce_head()?;
+                return Ok(true);
             }
-            // The trailing block, then the head as in the global step: the coordinates of the
-            // vectors after the head, reduced modulo its entries, give |mu_ji| <= 1/2 against it.
-            let err = global::size_reduce_columns(
-                self.r.as_mut().submatrix_mut(h, h, n - h, n - h),
-                &mut self.w[h * n + h..],
-                n,
-                Self::coefficient_bound(),
-                r_err,
-            )?;
-            if !(global::max_mu(self.r.as_ref().submatrix(h, h, n - h, n - h)) + err <= ETA
-                && global::is_weakly_reduced(self.r.as_ref(), self.p.delta))
-            {
-                return Ok(false);
-            }
-            self.apply_w(h, n)?;
-            self.reduce_head()?;
-            Ok(true)
+            unreachable!("the double-double pass decides")
         })();
         self.timings.finish += t.elapsed();
         res

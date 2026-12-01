@@ -3,29 +3,13 @@
 ## Unreleased
 
 latred now reduces bases beyond the range of 64-bit integers and double precision, by repeating
-a reduction with more where it fails. On the S2 bases of dimension 512 and 1024 that were
-compared, it returned the same bases as 0.2.1, byte for byte, as fast. Where the corrected error
-estimate below asks for a double-double R-factor in the final check, a basis can differ from
-0.2.1's. Contrary to 0.2.1's changelog, its final check does compute that R-factor on the S2
-bases of dimension 512 and 1024: their bases are the same as 0.2.0's, but they take 15% and 13%
-longer than with 0.2.0, and so with this version (see docs/performance.md).
+a reduction with more where it fails. The 64-bit reduction in double precision runs first, as in
+0.2.2, so bases within its range are reduced as before.
 Code written for 0.2.x compiles unchanged unless it builds a `verify::LllReport` or matches all
 its fields, since `LllReport` gains two fields and becomes non-exhaustive. Otherwise the API only
 gains items, `Reduction` gains a matrix type parameter that defaults to `IntMatrix`, and the
 other structures that gain fields were non-exhaustive already.
 
-- **Fix.** The estimate of the rounding errors of the R-factor, which decides whether the final
-  check runs in double or double-double precision, took each column's own term,
-  16 n ε ‖bᵢ‖ / Rᵢᵢ, but missed that Rᵢⱼ moves with the length of the later vector bⱼ. A
-  development version returned NTRU-like bases of dimension 128 and 256 with 62-bit moduli that
-  are not size-reduced, with |μᵢⱼ| up to 16.8. The estimate now takes the smallest Rᵢᵢ up to j,
-  and the final check adds the R-factor's error, times the coefficients of the size reduction, to
-  the |μᵢⱼ| it compares with η. 0.2.1 has the same estimate, but returned only δ-LLL-reduced
-  bases on the NTRU-like, knapsack and uniform bases tried, where its 64-bit reduction fails
-  earlier. The estimate is not a bound, as 0.2.1's changelog has it: it held with a wide margin on
-  the Seysen-reduced bases on which the final check decides, but it can be far too small on
-  size-reduced ones, as with `--global size`, and the Lovász ratios get no allowance for it (see
-  the limitations in docs/reduction.md).
 - **128-bit integers.** A reduction whose 64-bit integers overflow, or which runs out of precision
   with the segments of [DPS25], is repeated with 128-bit integers (`Reduction::wide`), whose
   global steps take rounding coefficients up to 2⁶² and whose segments cap the entries of their
@@ -63,6 +47,38 @@ other structures that gain fields were non-exhaustive already.
   binary to run, and checks lattices beyond q-ary ones with FLINT when `tools/crosscheck` is
   built, and records in `lll_certain` whether the verifier could decide the LLL conditions. The
   cross-check's outputs mode records the modulus of each case.
+
+## 0.2.2 (2026-12-01)
+
+Results are unchanged on the benchmark sets: on all 170 bases of S1 and S2, 0.2.2 returned the
+same bases as 0.2.1, byte for byte, and `latred verify` found every one δ-LLL-reduced. The changes
+are to the final check, which decides whether a basis is returned.
+
+- **Faster final check.** Its double-double QR decomposition applies the reflectors a panel at a
+  time, keeps four partial sums in its dot products, and on x86-64 uses the fused multiply-add
+  instruction where the processor has it (without the target feature, `f64::mul_add` is a library
+  call there). On a block of 832 vectors, as in the final check of an S2 basis of dimension 1024, it
+  took 0.17 s instead of 0.58 s with 8 threads on an AMD EPYC server. On the S2 bases of dimension
+  512 and 1024, the median times of 10 alternating runs with 8 threads were 2.01 s and 4.26 s for
+  0.2.2, against 2.06 s and 4.80 s for 0.2.1 and 1.90 s and 4.11 s for 0.2.0.
+- **Fix.** The estimate of the R-factor's rounding errors, which decides whether the final check
+  runs in double or double-double precision, took each column's own term,
+  16 n ε ‖bᵢ‖ / Rᵢᵢ, but missed that Rᵢⱼ moves with the length of the later vector bⱼ. A
+  development version returned NTRU-like bases of dimension 128 and 256 with 62-bit moduli that
+  are not size-reduced, with |μᵢⱼ| up to 16.8. The estimate now takes the smallest Rᵢᵢ up to j,
+  and the final check allows for the remaining error: it adds it to the |μᵢⱼ| it compares with η,
+  and checks a Lovász ratio within that error of δ again in double-double, where a ratio that
+  close is decided as computed. 0.2.1's 64-bit reduction did not reach such bases: on 309
+  NTRU-like, knapsack and uniform bases tried, it returned only δ-LLL-reduced ones.
+- **Fix.** With `--global size` (`GlobalStep::SizeReduction`), the final check decided on a
+  size-reduced basis, whose R-factor is badly conditioned, so that its estimate of the rounding
+  errors could be far too small (see the limitations in docs/reduction.md). A Seysen step now comes
+  first, so that the final check always decides on a Seysen-reduced basis.
+- **Corrections to 0.2.1's entry.** Its guard does compute a double-double R-factor on the S2
+  bases of dimension 512 and 1024: with the same bases as 0.2.0, 0.2.1 took 8% to 15% longer at
+  dimension 512 and 13% to 17% at 1024 in two comparisons. And its bound on the rounding errors is
+  an estimate, not a bound: on the Seysen-reduced bases on which the final check decides it held
+  with a wide margin, but on size-reduced ones it can be far too small.
 
 ## 0.2.1 (2026-11-30)
 

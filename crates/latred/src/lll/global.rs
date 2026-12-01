@@ -530,6 +530,17 @@ fn nearest_plane(
     Ok(())
 }
 
+/// The smallest Lovász ratio $`(R_{i,i+1}^2 + R_{i+1,i+1}^2) / R_{ii}^2`$ minus `delta`, over
+/// every $`i`$: nonnegative exactly when [`is_weakly_reduced`] holds, up to rounding.
+pub(crate) fn lovasz_margin(r: MatRef<'_, f64>, delta: f64) -> f64 {
+    (0..r.nrows().saturating_sub(1))
+        .map(|i| {
+            let (a, b, c) = (r[(i, i)], r[(i, i + 1)], r[(i + 1, i + 1)]);
+            (b * b + c * c) / (a * a) - delta
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
 /// Whether the R-factor satisfies Lovász' condition $`\delta R_{ii}^2 \le R_{i,i+1}^2 +
 /// R_{i+1,i+1}^2`$ at every $`i`$, Equation (1) of \[DPS25\].
 pub(crate) fn is_weakly_reduced(r: MatRef<'_, f64>, delta: f64) -> bool {

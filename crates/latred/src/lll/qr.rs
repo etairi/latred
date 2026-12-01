@@ -332,6 +332,139 @@ impl Qr {
     }
 }
 
+/// The dot product of `x` and `y` in double-double, with four independent partial sums so that
+/// the additions overlap instead of waiting for each other.
+#[inline(always)]
+fn dot_dd(x: &[Dd], y: &[Dd]) -> Dd {
+    let mut s = [Dd::ZERO; 4];
+    let (xc, xr) = x.split_at(x.len() / 4 * 4);
+    let (yc, yr) = y.split_at(xc.len());
+    for (a, b) in xc.as_chunks::<4>().0.iter().zip(yc.as_chunks::<4>().0) {
+        s[0] = s[0] + a[0] * b[0];
+        s[1] = s[1] + a[1] * b[1];
+        s[2] = s[2] + a[2] * b[2];
+        s[3] = s[3] + a[3] * b[3];
+    }
+    for (&a, &b) in xr.iter().zip(yr) {
+        s[0] = s[0] + a * b;
+    }
+    (s[0] + s[1]) + (s[2] + s[3])
+}
+
+/// Applies the reflection with vector `v` and $`\mathbf{v}^T\mathbf{v}`$ = `vtv` to `y`.
+#[inline(always)]
+fn reflect_dd(y: &mut [Dd], v: &[Dd], vtv: Dd) {
+    let w = dot_dd(v, y);
+    let f = (w + w) / vtv;
+    for (yi, &vi) in y.iter_mut().zip(v) {
+        *yi = *yi - f * vi;
+    }
+}
+
+/// A panel's reflectors: the first column, the vector from there on, and its squared norm when it
+/// is not zero.
+type Panel = [(usize, Vec<Dd>, Option<Dd>)];
+
+/// Applies the reflectors of `panel`, in order, to `row`.
+#[inline(always)]
+fn apply_panel_portable(row: &mut [Dd], panel: &Panel) {
+    for (k, v, vtv) in panel {
+        if let Some(vtv) = vtv {
+            reflect_dd(&mut row[*k..], v, *vtv);
+        }
+    }
+}
+
+/// [`apply_panel_portable`] with the fused multiply-add of the double-double products as an
+/// instruction: without the target feature, `f64::mul_add` is a library call on x86-64, which
+/// made the decomposition twice as slow. The results are the same, since both round once.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn apply_panel_fma(row: &mut [Dd], panel: &Panel) {
+    apply_panel_portable(row, panel)
+}
+
+/// Whether the FMA version of the double-double kernels can run.
+#[cfg(target_arch = "x86_64")]
+fn fma() -> bool {
+    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+}
+
+/// Applies the reflectors of `panel` to `row`, with the fused multiply-add as an instruction when
+/// `fma` says the CPU has it.
+#[inline(always)]
+fn apply_panel(row: &mut [Dd], panel: &Panel, fma: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if fma {
+        // SAFETY: `fma` comes from `fma()`, so the CPU supports AVX2 and FMA.
+        #[allow(unsafe_code)]
+        return unsafe { apply_panel_fma(row, panel) };
+    }
+    let _ = fma;
+    apply_panel_portable(row, panel)
+}
+
+/// Rows per panel of reflectors in [`householder_rows_dd`].
+const DD_PANEL: usize = 16;
+
+/// Householder reflections in double-double on the `m` rows of `a`, each `len0` long, row-major,
+/// as in an LQ decomposition: reflector k maps row k, from column k on, onto
+/// $`\alpha \mathbf{e}_1`$ with $`\alpha = -\operatorname{sign}(x_0) \lVert\mathbf{x}\rVert`$, the
+/// stable choice. Returns the upper triangular factor, row-major $`m \times m`$.
+///
+/// The reflectors are computed a panel of [`DD_PANEL`] rows at a time and then applied to every
+/// later row in turn, with one parallel pass per panel instead of one per reflector, the dot
+/// products keep four partial sums (see [`dot_dd`]), and on x86-64 the products use the fused
+/// multiply-add instruction where the CPU has it. On a block of 832 rows, as in the final check of
+/// a q-ary basis of dimension 1024, this took 0.17 s instead of 0.61 s with 8 threads on an AMD
+/// EPYC server.
+fn householder_rows_dd(a: &mut [Dd], m: usize, len0: usize) -> Result<Vec<Dd>> {
+    #[cfg(target_arch = "x86_64")]
+    let fma = fma();
+    #[cfg(not(target_arch = "x86_64"))]
+    let fma = false;
+    let mut rr = vec![Dd::ZERO; m * m];
+    let mut k0 = 0;
+    while k0 < m {
+        let k1 = (k0 + DD_PANEL).min(m);
+        let mut panel: Vec<(usize, Vec<Dd>, Option<Dd>)> = Vec::with_capacity(k1 - k0);
+        for k in k0..k1 {
+            let x = &a[k * len0 + k..(k + 1) * len0];
+            let norm = dot_dd(x, x).sqrt();
+            if !norm.is_finite() {
+                return Err(Error::Precision(
+                    "non-finite value in the double-double QR decomposition".into(),
+                ));
+            }
+            let alpha = if x[0] < Dd::ZERO { norm } else { -norm };
+            let mut v = x.to_vec();
+            v[0] = v[0] - alpha;
+            let vtv = dot_dd(&v, &v);
+            rr[k * m + k] = alpha;
+            let vtv = (vtv.to_f64() != 0.0 && k + 1 < m).then_some(vtv);
+            panel.push((k, v, vtv));
+            // The rest of the panel receives this reflector now, the later rows after the panel.
+            let one = &panel[panel.len() - 1..];
+            for row in a[(k + 1) * len0..k1 * len0].chunks_mut(len0) {
+                apply_panel(row, one, fma);
+            }
+        }
+        if k1 < m {
+            a[k1 * len0..]
+                .par_chunks_mut(len0)
+                .for_each(|row| apply_panel(row, &panel, fma));
+        }
+        // Column k of a later row is final once reflector k has passed over it.
+        for k in k0..k1 {
+            for j in k + 1..m {
+                rr[k * m + j] = a[j * len0 + k];
+            }
+        }
+        k0 = k1;
+    }
+    Ok(rr)
+}
+
 /// The R-factor of the basis, row-major n × d, computed in double-double precision and rounded to
 /// doubles, for when the decomposition in double precision is too inaccurate (see
 /// [`error_bound`]): Householder reflections on the coordinates after the first `skip`, whose
@@ -352,41 +485,7 @@ pub(crate) fn r_factor_dd<I: Int>(
                 .map(|x| Dd::from_i128(x.to_i128()))
         })
         .collect();
-    let mut rr = vec![Dd::ZERO; m * m];
-    let mut v = vec![Dd::ZERO; len0];
-    for k in 0..m {
-        let len = len0 - k;
-        let x = &a[k * len0 + k..(k + 1) * len0];
-        let norm = x.iter().fold(Dd::ZERO, |s, &xi| s + xi * xi).sqrt();
-        if !norm.is_finite() {
-            return Err(Error::Precision(
-                "non-finite value in the double-double QR decomposition".into(),
-            ));
-        }
-        // Reflect x onto alpha e_1 with alpha = -sign(x_0) ||x||, the stable choice.
-        let alpha = if x[0] < Dd::ZERO { norm } else { -norm };
-        v[..len].copy_from_slice(x);
-        v[0] = v[0] - alpha;
-        let vtv = v[..len].iter().fold(Dd::ZERO, |s, &vi| s + vi * vi);
-        rr[k * m + k] = alpha;
-        if vtv.to_f64() != 0.0 && k + 1 < m {
-            let v = &v[..len];
-            a[(k + 1) * len0..].par_chunks_mut(len0).for_each(|row| {
-                let y = &mut row[k..];
-                let w = v
-                    .iter()
-                    .zip(y.iter())
-                    .fold(Dd::ZERO, |s, (&vi, &yi)| s + vi * yi);
-                let f = (w + w) / vtv;
-                for (yi, &vi) in y.iter_mut().zip(v) {
-                    *yi = *yi - f * vi;
-                }
-            });
-        }
-        for j in k + 1..m {
-            rr[k * m + j] = a[j * len0 + k];
-        }
-    }
+    let rr = householder_rows_dd(&mut a, m, len0)?;
     for j in 0..n {
         let dst = r.col_as_slice_mut(j);
         dst.fill(0.0);
@@ -412,15 +511,18 @@ pub(crate) fn r_factor_dd<I: Int>(
     Ok(())
 }
 
-/// A bound on the rounding errors of the R-factor `r` of the basis (row-major n × d) as
+/// An estimate of the rounding errors of the R-factor `r` of the basis (row-major n × d) as
 /// [`Qr::r_factor_skip`] computes it with the head `skip`, relative to the diagonal entry of their
 /// row: the largest $`16 n \varepsilon \|\mathbf{b}_j'\| / R_{ii}`$ over $`i \le j`$ after the
 /// head, with $`\mathbf{b}_j'`$ the coordinates of $`\mathbf{b}_j`$ after `skip`, which are the
 /// ones factored. Householder's decomposition is the exact one of a basis whose vectors moved by
 /// up to $`16 n \varepsilon \|\mathbf{b}_j'\|`$ (to first order), which moves $`R_{ij}`$, and so
-/// $`\mu_{ji} = R_{ij} / R_{ii}`$, by about that much over $`R_{ii}`$. A later vector much longer
-/// than an earlier Gram–Schmidt vector, as in NTRU-like bases whose short vectors come first,
-/// makes this far larger than for $`i = j`$ alone.
+/// $`\mu_{ji} = R_{ij} / R_{ii}`$, by about that much over $`R_{ii}`$ when the earlier vectors are
+/// held fixed. A later vector much longer than an earlier Gram–Schmidt vector, as in NTRU-like
+/// bases whose short vectors come first, makes this far larger than for $`i = j`$ alone. It is not
+/// a bound: the moves of the earlier vectors also turn the directions that the later ones are
+/// measured against, by more the worse the basis is conditioned. It held with a wide margin on the
+/// Seysen-reduced bases of the final check, and not on size-reduced ones.
 pub(crate) fn error_bound<I: Int>(
     basis: &[I],
     n: usize,
@@ -445,6 +547,90 @@ pub(crate) fn error_bound<I: Int>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one-reflector-at-a-time double-double decomposition that [`householder_rows_dd`]
+    /// replaced, as a reference.
+    fn householder_rows_dd_reference(a: &mut [Dd], m: usize, len0: usize) -> Vec<Dd> {
+        let mut rr = vec![Dd::ZERO; m * m];
+        let mut v = vec![Dd::ZERO; len0];
+        for k in 0..m {
+            let len = len0 - k;
+            let x = &a[k * len0 + k..(k + 1) * len0];
+            let norm = x.iter().fold(Dd::ZERO, |s, &xi| s + xi * xi).sqrt();
+            if !norm.is_finite() {
+                panic!("non-finite");
+            }
+            // Reflect x onto alpha e_1 with alpha = -sign(x_0) ||x||, the stable choice.
+            let alpha = if x[0] < Dd::ZERO { norm } else { -norm };
+            v[..len].copy_from_slice(x);
+            v[0] = v[0] - alpha;
+            let vtv = v[..len].iter().fold(Dd::ZERO, |s, &vi| s + vi * vi);
+            rr[k * m + k] = alpha;
+            if vtv.to_f64() != 0.0 && k + 1 < m {
+                let v = &v[..len];
+                a[(k + 1) * len0..].par_chunks_mut(len0).for_each(|row| {
+                    let y = &mut row[k..];
+                    let w = v
+                        .iter()
+                        .zip(y.iter())
+                        .fold(Dd::ZERO, |s, (&vi, &yi)| s + vi * yi);
+                    let f = (w + w) / vtv;
+                    for (yi, &vi) in y.iter_mut().zip(v) {
+                        *yi = *yi - f * vi;
+                    }
+                });
+            }
+            for j in k + 1..m {
+                rr[k * m + j] = a[j * len0 + k];
+            }
+        }
+        rr
+    }
+
+    /// The blocked decomposition agrees with the reference to double-double precision.
+    #[test]
+    fn blocked_double_double_householder_agrees() {
+        use crate::rng::Rng;
+        let mut rng = Rng::new(11);
+        for (m, len0) in [(1, 1), (3, 5), (16, 16), (17, 20), (40, 44), (70, 70)] {
+            let a0: Vec<Dd> = (0..m * len0)
+                .map(|_| Dd::from_i64(rng.range_i64(-1 << 40, 1 << 40)))
+                .collect();
+            let (mut a1, mut a2) = (a0.clone(), a0);
+            let r1 = householder_rows_dd(&mut a1, m, len0).unwrap();
+            let r2 = householder_rows_dd_reference(&mut a2, m, len0);
+            for k in 0..m {
+                let scale = r2[k * m + k].abs().to_f64();
+                for j in k..m {
+                    let e = (r1[k * m + j] - r2[k * m + j]).abs().to_f64();
+                    assert!(e <= 1e-28 * scale, "{m} x {len0}: ({k}, {j}) off by {e:e}");
+                }
+            }
+        }
+    }
+
+    /// Time of the double-double decomposition at the size of the final check on S2 at n = 1024.
+    #[test]
+    #[ignore]
+    fn time_double_double_householder() {
+        use crate::rng::Rng;
+        let (m, len0) = (832, 832);
+        let mut rng = Rng::new(3);
+        let a0: Vec<Dd> = (0..m * len0)
+            .map(|_| Dd::from_i64(rng.range_i64(-1 << 30, 1 << 30)))
+            .collect();
+        for round in 0..3 {
+            let mut a = a0.clone();
+            let t = std::time::Instant::now();
+            householder_rows_dd(&mut a, m, len0).unwrap();
+            let blocked = t.elapsed();
+            let mut a = a0.clone();
+            let t = std::time::Instant::now();
+            householder_rows_dd_reference(&mut a, m, len0);
+            let reference = t.elapsed();
+            eprintln!("round {round}: blocked {blocked:?}, reference {reference:?}");
+        }
+    }
 
     /// The R-factor reproduces the Gram matrix of the basis.
     /// The double-double R-factor agrees with the generic one of `gso` without a head, and with

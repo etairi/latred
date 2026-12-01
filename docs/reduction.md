@@ -49,14 +49,18 @@ the basis once, so that $`|\mu_{ij}| \le 1/2`$ up to rounding. Seysen's reductio
 size-reduces the superdiagonal of the R-factor [DPS25, Remark 2], which is all that Lovász'
 condition depends on, so the condition still holds afterwards. Both conditions are checked on the
 size-reduced R-factor before the basis is returned. That R-factor comes from a QR decomposition in
-double precision, or in double-double precision when the rounding errors of the former may exceed
-$`2^{-20}`$ of a diagonal entry (see [Issues found](#issues-found)). `--weak` skips this step and
+double precision, or in double-double precision when the estimated rounding errors of the former
+exceed $`2^{-20}`$ of a diagonal entry (see [Issues found](#issues-found)). Both conditions allow
+for the remaining error: the bound on the $`|\mu_{ij}|`$ holds with it added, and when a Lovász
+ratio is closer to $`\delta`$ than its error, the check is repeated in double-double, where a ratio
+that close is decided as computed. With `--global size`, the basis is size-reduced at that point,
+which makes the estimate unreliable, so a Seysen step comes first. `--weak` skips this step and
 returns BLASter's weakly reduced output.
 
 Before the reduction, a q-ary basis with its q-vectors $`q\,\mathbf{e}_j`$ after all the other
 vectors, the layout of fplll's `latticegen` and of `generate::qary`, is reversed, as BLASter
-reverses it (`Params::order`, `InputOrder::Auto` by default; `Reduction::reversed` tells whether
-it happened). In the given order, the Gram–Schmidt norms of such a basis rise from 1 to $`q`$,
+reverses it (`Params::order`, `InputOrder::Auto` by default, with `Reduction::reversed` telling
+whether it happened). In the given order, the Gram–Schmidt norms of such a basis rise from 1 to $`q`$,
 they span more bits, and double precision runs out sooner: at dimension 1024 with a 30-bit modulus,
 every basis tried failed with a `Precision` error in the given order and reduced in the reversed
 one. `InputOrder::AsGiven`, and `--no-reverse` for `latred lll`, keep the order. The
@@ -123,8 +127,9 @@ diagonal entry (q-ary bases of dimension 512 to 2048, NTRU-like ones of dimensio
 size-reduced bases the estimate can be far too small (see [Limitations](#limitations)). The final
 check computes the R-factor in double-double when the estimate exceeds $`2^{-20}`$, adds the
 remaining error, multiplied by the coefficients of the size reduction, to the $`|\mu_{ij}|`$ that
-it compares with $`\eta`$, and fails with a `Precision` error when even double-double is not
-accurate enough (see [Issues found](#issues-found)).
+it compares with $`\eta`$, checks a Lovász ratio within that error of $`\delta`$ again in
+double-double, and fails with a `Precision` error when even double-double is not accurate enough
+(see [Issues found](#issues-found)).
 
 **The rank check** after the first QR decomposition runs on the coordinates after the leading
 multiples of coordinate vectors (see [Algorithm](#algorithm)), whose Gram–Schmidt norms are known
@@ -273,8 +278,8 @@ $`\ell = 64`$ at dimensions 512 and 1024. Larger segments also need more precisi
 (`Params::segment` 0, `--segment 0`), latred takes $`\ell = 64`$ below dimension 512, 96 below
 2048 and 128 from there on, and `Reduction::segment` reports the size used. On q-ary bases of
 dimension 512 to 2048 with a 30-bit modulus, in the reversed order, these sizes needed about half
-as many iterations as 64, every basis tried was reduced, and LLL was 1.2 to 2.3 times faster;
-below 512, larger segments were slower. Before the R-factor was updated through the local step
+as many iterations as 64, every basis tried was reduced, and LLL was 1.2 to 2.3 times faster.
+Below 512, larger segments were slower. Before the R-factor was updated through the local step
 instead of computed again, $`\ell = 96`$ failed on some of these bases with rounding coefficients
 beyond $`2^{53}`$. In the order of fplll's `latticegen`, with the q-vectors last, $`\ell = 96`$
 still fails at dimension 512, where 64 succeeds. A reduction with the default whose larger segments
@@ -291,9 +296,10 @@ attempt. A segment size given explicitly is used as it is.
   NTRU-like bases with large moduli, the short vectors come first, with Gram–Schmidt norms near
   $`2^5`$, and long ones after, near $`2^{57}`$. A development version of latred returned such
   bases of dimension 128 and 256 with 62-bit moduli as reduced, with $`|\mu_{ij}|`$ up to 1.39
-  and 16.8. The estimate now takes the smallest $`R_{ii}`$ up to $`j`$ (see
-  [Precision and integer width](#precision-and-integer-width)). 0.2.1 has the same estimate, but its
-  64-bit reduction did not reach such bases: on 309 NTRU-like, knapsack and uniform bases from
+  and 16.8. Since 0.2.2 the estimate takes the smallest $`R_{ii}`$ up to $`j`$ (see
+  [Precision and integer width](#precision-and-integer-width)), and the final check adds the
+  remaining error to the $`|\mu_{ij}|`$ and allows for it in the Lovász ratios. 0.2.1 has the same
+  estimate, but its 64-bit reduction did not reach such bases: on 309 NTRU-like, knapsack and uniform bases from
   fplll's `latticegen`, of dimension 32 to 512 with entries of 20 to 62 bits, it returned 169
   bases, all $`\delta`$-LLL-reduced (123 checked exactly, the others in double-double), and
   failed with errors on the others.
@@ -310,9 +316,14 @@ attempt. A segment size given explicitly is used as it is.
   returned such a basis of dimension 1024 with a 42-bit modulus as reduced, with
   $`|\mu_{ij}|`$ up to 0.5187 and a Lovász ratio of 0.9874, which FLINT's exact check confirmed
   is not $`\delta`$-LLL-reduced. Since 0.2.1 the final check estimates those errors and computes
-  the R-factor in double-double precision when they may exceed
-  $`2^{-20}`$ of a diagonal entry. latred 0.2.0 rejects such bases at the start, with its rank
-  check, and on 357 q-ary bases near its limits it returned no wrong output.
+  the R-factor in double-double precision when they may exceed $`2^{-20}`$ of a diagonal entry.
+  latred 0.2.0 rejects such bases at the start, with its rank check, and on 357 q-ary bases near
+  its limits it returned no wrong output.
+- **The guard of 0.2.1 cost time on S2.** Its estimate asks for a double-double R-factor in the
+  final check of the S2 bases of dimension 512 and 1024, which 0.2.1's changelog said it would not
+  do on the benchmark sets: it returned the same bases as 0.2.0 but took 8% to 15% longer at
+  dimension 512 and 13% to 17% at 1024, in two comparisons. The double-double decomposition of
+  0.2.2 is faster (see the changelog).
 - **The recursive size reduction's R-factor can drift from its transformation.** The size
   reduction of [DPS25, App. A] applies, for each pair of halves of an interval, coefficients
   relative to the already reduced left half to the R-factor in double precision, and composes the
@@ -369,22 +380,20 @@ attempt. A segment size given explicitly is used as it is.
   [Precision and integer width](#precision-and-integer-width)) can be far too small on
   size-reduced bases, which are badly conditioned [DPS25, Sec. 2.2]: for latred's output of
   dimension 1024 with a 60-bit modulus, two double-double decompositions, one with the coordinates
-  reversed, differed by 2.0 of a diagonal entry, where the estimate is about $`10^{-8}`$. The
-  final check decides on a Seysen-reduced basis, except with `--global size`
-  (`GlobalStep::SizeReduction`), where the basis is size-reduced. There, R-factors that final
-  checks accepted as accurate were off by up to $`2.9 \cdot 10^{-3}`$ of a diagonal entry against
-  an estimate of $`5.3 \cdot 10^{-7}`$ in double precision, and by $`2.3 \cdot 10^{-3}`$ against
-  $`3.9 \cdot 10^{-8}`$ in double-double (q-ary bases of dimension 512 with 50- and 60-bit
-  moduli), and by $`4 \cdot 10^{-4}`$ against $`5 \cdot 10^{-8}`$ on an NTRU-like basis of
-  dimension 256 with a 62-bit modulus. Of eleven bases tried with `--global size`, seven gave
-  $`\delta`$-LLL-reduced outputs, three failed with errors and one did not finish within 30
-  minutes, but errors of that size can let a basis through that is not reduced. The check
-  also adds the estimated error to the $`|\mu_{ij}|`$ but not to the Lovász ratios, which
-  `latred verify` holds to $`\delta`$ within a relative $`10^{-9}`$: an output whose Lovász ratio
-  is within the R-factor's error of $`\delta`$ could fall short of it. None has been seen, but
-  they come close: the smallest Lovász ratio of the 1168 outputs verified in the runs over S3,
-  S3X and S4 was 0.9900009 for $`\delta = 0.99`$, while the final check accepts double-precision
-  R-factors whose estimated error is up to $`2^{-20} \approx 9.5 \cdot 10^{-7}`$.
+  reversed, differed by 2.0 of a diagonal entry, where the estimate is about $`10^{-8}`$. Up to
+  0.2.1, and in the development version before 0.2.2's changes, `--global size`
+  (`GlobalStep::SizeReduction`) made the final check decide on such a basis. On S2 bases of
+  dimension 256, the double-precision R-factors it accepted were off by twice their estimate
+  ($`1.4 \cdot 10^{-7}`$ against $`7.1 \cdot 10^{-8}`$). On larger moduli they were off by up to
+  $`2.9 \cdot 10^{-3}`$ of a diagonal entry against an estimate of $`5.3 \cdot 10^{-7}`$ in double
+  precision, and by $`2.3 \cdot 10^{-3}`$ against $`3.9 \cdot 10^{-8}`$ in double-double (q-ary
+  bases of dimension 512 with 50- and 60-bit moduli), and by $`4 \cdot 10^{-4}`$ against
+  $`5 \cdot 10^{-8}`$ on an NTRU-like basis of dimension 256 with a 62-bit modulus. Since 0.2.2 a
+  Seysen step comes first there: on the same S2 bases the estimate was then 1000 to 2300 times
+  above the error, as in the default mode, where the final check always decides on a
+  Seysen-reduced basis. A Lovász ratio within the estimated error of $`\delta`$ is checked again
+  in double-double, where it is decided as computed. `latred verify` and FLINT check the outputs
+  independently.
 - **Integer width.** The reduction itself runs in 64-bit or 128-bit integers. `reduce_big` takes
   entries of any size, but a basis whose reduced vectors have entries beyond about $`2^{124}`$,
   such as an NTRU-like basis with a 128-bit modulus, fails. `reduce` returns 64-bit entries only.
