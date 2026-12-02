@@ -187,7 +187,10 @@ certified all 180 of their bases. The CI runs `families` with 20 to 120 vectors 
   above, such reports are uncertain rather than false negatives, but an uncertain report decides
   nothing: the FLINT certificate is the one to rely on for such bases. Close to a threshold, the
   check is uncertain too: at dimension 1024 with a 48-bit modulus, a Lovász ratio 0.0001 above
-  its bound with an error estimate of 0.002.
+  its bound with an error estimate of 0.002. latred's outputs for NTRU-like bases with 128-bit
+  moduli, which keep a vector of about $`2^{122}`$ next to one of norm 8, get uncertain reports
+  too (error estimates of several thousand), while FLINT certified all of those tried, of
+  dimension 16 to 256.
 - **Only q-ary inputs can be checked without the transformation**, for entries beyond 64 bits
   only with the transformation.
 - **Integer width.** A reconstructed $`\mathbf{U}`$ must fit in 64 bits: if one does not, the

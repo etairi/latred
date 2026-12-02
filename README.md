@@ -20,7 +20,8 @@ that were compared, and 0.3.0 takes as long as 0.2.2. Since 0.3.0 latred also re
 bases with moduli of up to 64 bits at every dimension up to 512, where BLASter's region ends
 between 54 bits (dimension 16) and 32 bits (dimension 512), up to 60 bits at dimension 1024 and
 54 bits, the largest tried, at dimension 2048, NTRU-like bases with 62-bit moduli up to dimension
-512, and bases with entries of any size, such as knapsack bases with 512-bit entries.
+512, and bases with entries of any size, such as knapsack bases with 512-bit entries. Since 0.3.1
+it reduces NTRU-like bases with 128-bit moduli too, up to dimension 256.
 The tables are in
 [docs/performance.md](https://github.com/etairi/latred/blob/main/docs/performance.md).
 
@@ -60,10 +61,11 @@ latred is tested on Linux, macOS and Windows, with Rust 1.88 and later.
 ### Limitations
 
 - The reduction computes Gram–Schmidt data in double precision, as BLASter does, with
-  double-double only in its fallbacks, which limits the lattices it can reduce [DPS25, Sec. 5.4].
-  Beyond that limit it returns an error.
-- The reduction itself runs in 64-bit or 128-bit integers: a basis whose reduced vectors have
-  entries beyond about 2¹²⁴, such as an NTRU-like basis with a 128-bit modulus, fails.
+  double-double and fixed point only in its fallbacks, which limits the lattices it can reduce
+  [DPS25, Sec. 5.4]. Beyond that limit it returns an error.
+- The reduction itself runs in 64-bit, 128-bit or 256-bit integers: a basis whose reduction needs
+  entries beyond 256 bits fails. The 256-bit reductions, which NTRU-like bases with 128-bit moduli
+  need, compute R-factors in fixed point and are slow: 110 s at dimension 256 with 4 threads.
 - The final check of the LLL conditions rests on an estimate of the rounding errors, not on a
   proof. `latred verify` and FLINT check outputs independently: [docs/reduction.md](https://github.com/etairi/latred/blob/main/docs/reduction.md#limitations)
   gives the measurements.

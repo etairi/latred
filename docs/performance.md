@@ -212,12 +212,17 @@ FLINT certified all of latred's. BLASter reads only 64-bit entries.
 | uniform | 100 | 0.112 s | – | 0.206 s (1.8×) | 0.129 s (1.2×) |
 | NTRU-like | 32 | 0.216 s | 0.936 s (4.3×) | 4.97 s (23×) | 3.07 s (14×) |
 | NTRU-like | 62 | 0.837 s | fails | 7.05 s (8.4×) | 29.4 s (35×) |
-| NTRU-like | 128 | fails | – | 9.15 s | 122 s |
+| NTRU-like | 128 | 9.13 s[^n128] | – | 9.15 s (1.0×) | 122 s (13×) |
 | scrambled | 64 | 0.139 s | – | 1.14 s (8.2×) | 0.543 s (3.9×) |
 | scrambled | 128 | 0.726 s | – | 8.47 s (12×) | 84.0 s (116×) |
 
-latred fails on the NTRU-like bases with 128-bit moduli, whose reduced vectors need entries
-beyond its 128-bit integers (see [reduction.md](reduction.md#limitations)). At dimension 512, it
+[^n128]: latred 0.3.1, which returns the same bases as 0.3.0 on every other row. latred 0.3.0
+    failed on these bases.
+
+The NTRU-like bases with 128-bit moduli take latred's 256-bit reductions with R-factors in fixed
+point (see [reduction.md](reduction.md#256-bit-reductions)), which latred 0.3.0 did not have: it
+failed on them. At dimension 256, latred reduced them in 110 s on average with 4 threads, and
+flatter in 66 s with 8 threads. FLINT certified latred's outputs. At dimension 512, it
 reduced the NTRU-like bases with 62-bit moduli in 74.5 s on average with 4 threads, and FLINT
 certified the three outputs. flatter took 464 s with 8 threads, and its outputs generate the
 lattice but are not δ-LLL-reduced. fplll reduced the 62-bit knapsack and uniform bases of

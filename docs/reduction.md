@@ -181,12 +181,67 @@ the others, and those whose reduction fails or whose output does not fit:
   bits gets the same steps at full scale, on $`(\mathbf{B} \mid \mathbf{I})`$, for as long as
   they make its largest entry smaller, and then narrower columns. A reduction takes at most 1000
   lifting steps.
+- Where the lifting fails in all these ways, it runs a **second pass** with wider columns,
+  measured differently, whose reduction of the full entries continues in **256-bit integers**
+  where 128-bit ones overflow or run out of precision (see
+  [256-bit reductions](#256-bit-reductions)). Bases that the first pass reduces never get there,
+  and neither do q-ary bases with moduli of up to 120 bits, whose lifting fails (see
+  [Limitations](#limitations)) and which have the reductions above.
 
 The products with large entries split them into balanced 62-bit digits and run as the exact
 products above, one per digit. `--lift` lifts from the start, and `--lift-bits` sets the width,
 by default $`\min(43 - \lceil \lg n \rceil, b_n - 4)`$ for $`n`$ vectors, at least 12, where
 $`b_n`$ is about the largest modulus of a q-ary basis that the 64-bit reduction handles (54 bits
 at $`n \le 16`$ down to 30 from $`n = 1024`$ on).
+
+### 256-bit reductions
+
+NTRU-like bases with 128-bit moduli have moduli above $`2^{127}`$, and their reduced bases keep
+a vector of about $`2^{122}`$ next to the planted short vector, of norm 8 in the bases of S4 at
+dimension 128. The lifting above takes their entries from 128 to about 122 bits and stops there:
+the column shifts follow the longest entry of each column, and the reduced basis itself has one
+that long. The basis it leaves has vectors of about $`2^{113}`$ whose Gram–Schmidt norms fall
+to $`2^{14}`$, and a Householder decomposition gives its $`\mu_{ij}`$ only at about 250 bits of
+precision: compared with one at 1000 bits, the errors were up to $`7 \cdot 10^{32}`$ at 106 bits
+(double-double), $`5 \cdot 10^{16}`$ at 159 bits, 1.8 at 212 bits and $`4 \cdot 10^{-16}`$ at
+265 bits. latred 0.3.0 failed on these bases. Where the lifting fails, a second pass now runs
+with two changes:
+
+- **Columns measured by their second longest entry**, with the longest kept within 62 bits after
+  the shift, so that one long vector does not stop the shifts from shrinking.
+- **Columns of 60 bits** instead of the default width (30 bits at dimension 256), whose scaled
+  reductions run in 128-bit integers. Narrower columns cannot see the Gram–Schmidt norms below
+  $`2^{\ell - b}`$ for columns of $`\ell`$ bits scaled to $`b`$. On an NTRU-like basis of
+  dimension 256 with a 128-bit modulus, the reduction took 92 s with 60-bit columns, 141 s with
+  46-bit ones, and 997 s with the first pass's columns.
+
+The reduction of the full entries at the end of that pass continues in 256-bit integers where
+128-bit ones fail, with four more fallbacks that only these reductions use:
+
+1. **R-factors in fixed point.** Once the rank check fails in double precision, the R-factor
+   comes from a Householder decomposition in fixed point on big integers, at the precision that
+   an estimate asks for: a decomposition at precision $`p`$ moves $`\mu_{ji}`$ by about
+   $`2^{4-p} \|\mathbf{b}_j\| \|\mathbf{b}_i\| / R_{ii}^2`$, within a factor of 5 of the
+   errors above. The diagonal needs far less precision, so the estimate starts from a
+   double-double decomposition, or from the precision of the previous iteration, and the
+   precision rises until the estimate stops asking for more. The R-factor is then rounded to
+   doubles, as the double-double one is.
+2. **Exact size reductions.** Where Seysen's step fails, as when it needs coefficients beyond
+   $`2^{120}`$ (the bound of its 128-bit transformation in these reductions, instead of
+   $`2^{100}`$), the vectors are size-reduced on the fixed-point R-factor itself, with exact
+   roundings. Coefficients computed from an R-factor in doubles carry its relative error of
+   about $`2^{-53}`$, so a coefficient of $`2^{111}`$, as these bases need to reduce their long
+   vector against the short one, comes out wrong by about $`2^{58}`$.
+3. **Segments that stop at large coefficients.** Within a segment, swaps between vectors whose
+   Gram–Schmidt norms differ by a factor $`F`$ produce size-reduction coefficients of up to about
+   $`F`$, beyond $`2^{53}`$ in these bases. Such a coefficient stops the segment as the cap on its
+   transformation does, and the next global step and iteration continue.
+4. **A final check in fixed point**, at the precision that brings the estimate of the rounding
+   errors below a quarter of its tolerance, where the double-double one exceeds it.
+
+The products with 256-bit entries split them into balanced digits small enough for exact
+products in 128-bit integers. The fixed-point decompositions dominate the time of these
+reductions: 80 of the 92 s above.
 
 ## Options
 
@@ -387,9 +442,11 @@ attempt. A segment size given explicitly is used as it is.
 ## Limitations
 
 - **Double precision.** The R-factor and the global steps use doubles, with double-double only
-  where the fallbacks above use it, which bounds the lattices latred can reduce. [DPS25, Sec. 5.4]
-  maps this region for BLASter on q-ary lattices. Outside it, latred returns a `Precision` or
-  `Overflow` error rather than a wrong result.
+  where the fallbacks above use it, and fixed point only in 256-bit reductions, which bounds the
+  lattices latred can reduce. [DPS25, Sec. 5.4] maps this region for BLASter on q-ary lattices.
+  Outside it, latred returns a `Precision` or `Overflow` error rather than a wrong result. The
+  segments compute in doubles throughout: in 256-bit reductions they stop at coefficients beyond
+  $`2^{53}`$ rather than fail, which costs iterations.
 - **The final check is not a proof.** Its estimate of the R-factor's rounding errors (see
   [Precision and integer width](#precision-and-integer-width)) can be far too small on
   size-reduced bases, which are badly conditioned [DPS25, Sec. 2.2]: for latred's output of
@@ -408,11 +465,15 @@ attempt. A segment size given explicitly is used as it is.
   Seysen-reduced basis. A Lovász ratio within the estimated error of $`\delta`$ is checked again
   in double-double, where it is decided as computed. `latred verify` and FLINT check the outputs
   independently.
-- **Integer width.** The reduction itself runs in 64-bit or 128-bit integers. `reduce_big` takes
-  entries of any size, but a basis whose reduced vectors have entries beyond about $`2^{124}`$,
-  such as an NTRU-like basis with a 128-bit modulus, fails. `reduce` returns 64-bit entries only.
+- **Integer width.** The reduction itself runs in 64-bit, 128-bit or 256-bit integers, the last
+  only in the second pass of the lifting. `reduce_big` takes entries of any size, but a basis
+  whose reduction needs entries beyond 256 bits fails. `reduce` returns 64-bit entries only.
+- **Speed of 256-bit reductions.** Their fixed-point decompositions cost far more than
+  double-double ones: 20 to 25 times at 260 bits on bases of dimension 128 and 256, and the
+  precision needed reached 540 to 790 bits in a reduction of dimension 256 with the first pass's
+  columns.
 - **Large coefficients.** A global step with a 128-bit transformation takes coefficients up to
-  $`2^{100}`$, but the entries of that transformation compose them, as
+  $`2^{100}`$ ($`2^{120}`$ in 256-bit reductions), but the entries of that transformation compose them, as
   $`\mathbf{W}_{12} = \mathbf{W}_{11} \mathbf{U}_{12}'`$ in Seysen's reduction [DPS25, Alg. 1], and
   can exceed 128 bits where two large coefficients meet, even when the vectors they produce are
   short. Such a step fails with an `Overflow` error. Applying the reductions of the tree level by

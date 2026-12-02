@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **NTRU-like bases with 128-bit moduli.** Where the lifting of `reduce_big` fails, a second pass
+  runs with columns of 60 bits, each measured by its second longest entry, and its reduction of
+  the full entries continues in 256-bit integers where 128-bit ones fail, with R-factors in fixed
+  point at the precision the basis needs, from a Householder decomposition on big integers, exact
+  size reductions where Seysen's step on an R-factor in doubles fails, segments that stop at a
+  size-reduction coefficient beyond 2⁵³ as at the cap on their transformations, and a final check
+  in fixed point (see docs/reduction.md, "256-bit reductions"). 0.3.0 failed on these bases at its
+  first rank check. Bases that 0.3.0 reduces take none of these steps: on all 170 bases of S1 and
+  S2 and on S4 without these bases, the outputs are those of 0.3.0, byte for byte.
 - **q-ary bases with any modulus.** `generate::qary_big` returns the q-ary bases of
   `generate::qary` as `BigMatrix` for moduli of any size, with the same entries below 2⁶³, and
   `latred gen qary` takes such moduli. It read the modulus as a 64-bit signed integer before.
