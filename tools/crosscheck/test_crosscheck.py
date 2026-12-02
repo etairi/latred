@@ -5,6 +5,7 @@ tools/crosscheck/build.sh or cargo build --release has not been run.
 """
 import json
 import os
+import random
 import stat
 import subprocess
 import sys
@@ -149,6 +150,59 @@ class Xcheck(unittest.TestCase):
         write(bad, u)
         code, r = self.check(self.basis, transform=bad)
         self.assertEqual((code, r["transform"]), (1, "wrong"))
+
+
+@unittest.skipUnless(XCHECK.exists(), "needs xcheck")
+class XcheckBigModulus(unittest.TestCase):
+    """The q-ary check with a modulus beyond a machine word, by congruences and determinant."""
+
+    Q = 2**127 - 1
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        n, k, q = 12, 6, cls.Q
+        rng = random.Random(5)
+        basis = [[q if j == i else 0 for j in range(n)] for i in range(k)]
+        basis += [[rng.randrange(q) for _ in range(k)] + [int(j == i) for j in range(n - k)]
+                  for i in range(n - k)]
+        cls.inp = Path(cls.dir.name) / "in.lat"
+        write(cls.inp, basis)
+        # Another basis of the same lattice, by unimodular row operations.
+        b = [list(r) for r in basis]
+        for i in range(1, n):
+            b[i] = [x + (i % 3 + 1) * y for x, y in zip(b[i], b[i - 1])]
+        b[0], b[1] = b[1], [-x for x in b[0]]
+        cls.basis = b
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def check(self, basis):
+        path = Path(self.dir.name) / "case.lat"
+        write(path, basis)
+        p = subprocess.run([XCHECK, self.inp, path, "--no-lll"], capture_output=True, text=True)
+        return p.returncode, json.loads(p.stdout)
+
+    def test_the_same_lattice(self):
+        code, r = self.check(self.basis)
+        self.assertEqual((code, r["lattice"], r["lattice_by"], r["q"], r["k"]),
+                         (0, "same", "qary", str(self.Q), 6))
+        self.assertNotIn("rowspace_mod_q", r)
+
+    def test_a_sublattice(self):
+        b = [list(r) for r in self.basis]
+        b[3] = [2 * x for x in b[3]]
+        code, r = self.check(b)
+        self.assertEqual((code, r["lattice"], r["rows_in_input_lattice"], r["det_is_q^k"]),
+                         (1, "different", True, False))
+
+    def test_another_lattice(self):
+        b = [list(r) for r in self.basis]
+        b[5][0] += 1
+        code, r = self.check(b)
+        self.assertEqual((code, r["lattice"], r["rows_in_input_lattice"]), (1, "different", False))
 
 
 if __name__ == "__main__":

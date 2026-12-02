@@ -151,6 +151,13 @@ def run_process(cmd, stdout_path, env, cpus, timeout):
             "timed_out": p.returncode < 0 and wall >= timeout, "stderr": stderr}
 
 
+def pending(tasks, rows):
+    """The tasks (n, q, seed) that have no row in `rows`, a CSV of an earlier run. A row matches on
+    q too: the S4 families of one dimension and seed differ only in q."""
+    done = {(int(r["n"]), r["q"], int(r["seed"])) for r in rows}
+    return [t for t in tasks if (t[0], str(t[1]), t[2]) not in done]
+
+
 def xcheck_lattice(inst, out, cpus):
     """Whether `out` generates the lattice of `inst`, by FLINT (tools/crosscheck/build.sh), for
     inputs that are not q-ary, where `latred verify` cannot tell without the transformation; None
@@ -237,11 +244,9 @@ def main():
     date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     csv_path = args.out or str(RESULTS / f"{date}-{machine_tag()}-{args.set}-{config}.csv")
     os.makedirs(os.path.dirname(csv_path), exist_ok=True)
-    done = set()
     if args.resume and os.path.exists(csv_path):
         with open(csv_path) as f:
-            done = {(int(r["n"]), int(r["seed"])) for r in csv.DictReader(f)}
-    tasks = [t for t in tasks if (t[0], t[2]) not in done]
+            tasks = pending(tasks, csv.DictReader(f))
 
     cpus = parse_range(args.cpus) if args.cpus else []
     if cpus and not args.shared_cpus and len(cpus) < args.jobs * threads:

@@ -19,8 +19,9 @@
    Same lattice ("lattice"). For a q-ary INPUT, with rows q e_j for the q-columns j and rows
    e_c + sum_j a_j e_j otherwise, the lattice is {x : x_j = sum_i x_{c(i)} a_ij mod q for every
    q-column j}, of determinant q^k for k q-rows. OUTPUT generates it exactly when every row of
-   OUTPUT satisfies these congruences and |det OUTPUT| = q^k, both checked exactly. For a prime q,
-   the reduced row echelon forms of INPUT and OUTPUT modulo q are compared as well. For any other
+   OUTPUT satisfies these congruences and |det OUTPUT| = q^k, both checked exactly, for q of any
+   size. For a prime q that fits in a machine word, the reduced row echelon forms of INPUT and
+   OUTPUT modulo q are compared as well. For any other
    INPUT, and with --hnf for a q-ary one too, the Hermite normal forms of INPUT and OUTPUT are
    computed and compared: they are equal exactly when the lattices are. The Hermite normal form is
    fast on generic lattices and slow on q-ary ones of dimension above about 160.
@@ -227,45 +228,79 @@ static int check_qary(const fmpz_mat_t B, const fmpz_mat_t C, const fmpz_t q, sl
                       const int *isq, const slong *idcol)
 {
     slong n = B->r, d = B->c, nq = k, ni = n - k;
-    ulong p = fmpz_get_ui(q);
+    int word = fmpz_abs_fits_ui(q);
     /* Rows of OUTPUT in the lattice: X A = Z mod q, with X the entries of OUTPUT in the identity
        columns, A the q-column entries of INPUT's identity rows and Z the entries of OUTPUT in the
-       q-columns. */
-    nmod_mat_t X, A, Y, Z;
-    nmod_mat_init(X, n, ni, p);
-    nmod_mat_init(A, ni, nq, p);
-    nmod_mat_init(Y, n, nq, p);
-    nmod_mat_init(Z, n, nq, p);
+       q-columns. In word arithmetic modulo q when q fits in a word, over the integers otherwise. */
     slong *qc = malloc(nq * sizeof(slong));
     for (slong j = 0, c = 0; j < d; j++)
         if (isq[j])
             qc[c++] = j;
-    for (slong i = 0, a = 0; i < n; i++)
+    int member = 1;
+    if (word)
     {
-        if (idcol[i] < 0)
-            continue;
+        ulong p = fmpz_get_ui(q);
+        nmod_mat_t X, A, Y, Z;
+        nmod_mat_init(X, n, ni, p);
+        nmod_mat_init(A, ni, nq, p);
+        nmod_mat_init(Y, n, nq, p);
+        nmod_mat_init(Z, n, nq, p);
+        for (slong i = 0, a = 0; i < n; i++)
+        {
+            if (idcol[i] < 0)
+                continue;
+            for (slong r = 0; r < n; r++)
+                nmod_mat_entry(X, r, a) = fmpz_fdiv_ui(fmpz_mat_entry(C, r, idcol[i]), p);
+            for (slong c = 0; c < nq; c++)
+                nmod_mat_entry(A, a, c) = fmpz_fdiv_ui(fmpz_mat_entry(B, i, qc[c]), p);
+            a++;
+        }
         for (slong r = 0; r < n; r++)
-            nmod_mat_entry(X, r, a) = fmpz_fdiv_ui(fmpz_mat_entry(C, r, idcol[i]), p);
-        for (slong c = 0; c < nq; c++)
-            nmod_mat_entry(A, a, c) = fmpz_fdiv_ui(fmpz_mat_entry(B, i, qc[c]), p);
-        a++;
+            for (slong c = 0; c < nq; c++)
+                nmod_mat_entry(Z, r, c) = fmpz_fdiv_ui(fmpz_mat_entry(C, r, qc[c]), p);
+        nmod_mat_mul(Y, X, A);
+        member = nmod_mat_equal(Y, Z);
+        nmod_mat_clear(X);
+        nmod_mat_clear(A);
+        nmod_mat_clear(Y);
+        nmod_mat_clear(Z);
     }
-    for (slong r = 0; r < n; r++)
-        for (slong c = 0; c < nq; c++)
-            nmod_mat_entry(Z, r, c) = fmpz_fdiv_ui(fmpz_mat_entry(C, r, qc[c]), p);
-    nmod_mat_mul(Y, X, A);
-    int member = nmod_mat_equal(Y, Z);
+    else
+    {
+        fmpz_mat_t X, A, Y;
+        fmpz_mat_init(X, n, ni);
+        fmpz_mat_init(A, ni, nq);
+        fmpz_mat_init(Y, n, nq);
+        for (slong i = 0, a = 0; i < n; i++)
+        {
+            if (idcol[i] < 0)
+                continue;
+            for (slong r = 0; r < n; r++)
+                fmpz_mod(fmpz_mat_entry(X, r, a), fmpz_mat_entry(C, r, idcol[i]), q);
+            for (slong c = 0; c < nq; c++)
+                fmpz_mod(fmpz_mat_entry(A, a, c), fmpz_mat_entry(B, i, qc[c]), q);
+            a++;
+        }
+        fmpz_mat_mul(Y, X, A);
+        for (slong r = 0; r < n && member; r++)
+            for (slong c = 0; c < nq && member; c++)
+            {
+                fmpz *y = fmpz_mat_entry(Y, r, c);
+                fmpz_sub(y, y, fmpz_mat_entry(C, r, qc[c]));
+                member = fmpz_divisible(y, q);
+            }
+        fmpz_mat_clear(X);
+        fmpz_mat_clear(A);
+        fmpz_mat_clear(Y);
+    }
     free(qc);
-    nmod_mat_clear(X);
-    nmod_mat_clear(A);
-    nmod_mat_clear(Y);
-    nmod_mat_clear(Z);
     printf(",\"rows_in_input_lattice\":%s", member ? "true" : "false");
 
-    /* For a prime q, the row spaces modulo q. */
+    /* For a prime q that fits in a word, the row spaces modulo q. */
     int same_space = 1;
-    if (n_is_prime(p))
+    if (word && n_is_prime(fmpz_get_ui(q)))
     {
+        ulong p = fmpz_get_ui(q);
         nmod_mat_t Bq, Cq;
         nmod_mat_init(Bq, n, d, p);
         nmod_mat_init(Cq, n, d, p);
@@ -399,7 +434,7 @@ int main(int argc, char **argv)
         int *isq = malloc(B->c * sizeof(int));
         slong *idcol = malloc(n * sizeof(slong));
         slong k = qary(B, q, isq, idcol);
-        int by_qary = k > 0 && fmpz_abs_fits_ui(q), by_hnf = want_hnf || !by_qary, same = 1;
+        int by_qary = k > 0, by_hnf = want_hnf || !by_qary, same = 1;
         if (by_qary)
         {
             printf(",\"q\":\"");

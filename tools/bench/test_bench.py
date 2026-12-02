@@ -4,7 +4,7 @@ import re
 import unittest
 
 from common import SETS, bit_length, instance_path, is_prime, latticegen_command, next_prime, parse_range, scramble
-from run import parse_blaster_stderr, parse_latred_stderr, tool_command
+from run import parse_blaster_stderr, parse_latred_stderr, pending, tool_command
 
 # What BLASter prints with -v, from its README at commit a3ce954.
 BLASTER_STDERR = """E[∥b₁∥] ~ 393.44 < 631 (GH: λ₁ ~ 68.77)
@@ -104,6 +104,12 @@ class TestHarness(unittest.TestCase):
     def test_blaster_output_parsing(self):
         self.assertEqual(parse_blaster_stderr(BLASTER_STDERR), {
             "iterations": 8, "t_qr": 0.006, "t_lll": 0.041, "t_seysen": 0.013, "t_matmul": 0.007})
+
+    def test_resume_tells_families_apart(self):
+        # S4 rows of one dimension and seed differ only in the family, S1 to S3 rows in q.
+        tasks = [(512, "ntru62", 0), (512, "ntru128", 0), (256, 829561, 1), (256, 829561, 2)]
+        rows = [{"n": "512", "q": "ntru62", "seed": "0"}, {"n": "256", "q": "829561", "seed": "1"}]
+        self.assertEqual(pending(tasks, rows), [(512, "ntru128", 0), (256, 829561, 2)])
 
 
 if __name__ == "__main__":

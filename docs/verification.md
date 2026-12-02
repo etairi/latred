@@ -137,10 +137,11 @@ does not depend on the order.
   decomposition with directed rounding, and accept a basis only when the conditions hold despite
   them. With `--exact`, a basis that they cannot certify is decided exactly. xcheck also proves
   that the output generates the input's lattice. For a q-ary input, every output row satisfies the
-  congruences that define the lattice and $`|\det \mathbf{B}'| = q^k`$ exactly, and for a prime
-  $`q`$ the reduced row echelon forms of both bases modulo $`q`$ are equal. For any other input,
-  the Hermite normal forms of both bases are equal. With `--transform`, it checks that
-  $`\mathbf{U}\mathbf{B} = \mathbf{B}'`$ and $`\det \mathbf{U} = \pm 1`$ exactly.
+  congruences that define the lattice and $`|\det \mathbf{B}'| = q^k`$ exactly, for $`q`$ of any
+  size, and for a prime $`q`$ that fits in a machine word the reduced row echelon forms of both
+  bases modulo $`q`$ are equal. For any other input, the Hermite normal forms of both bases are
+  equal. With `--transform`, it checks that $`\mathbf{U}\mathbf{B} = \mathbf{B}'`$ and
+  $`\det \mathbf{U} = \pm 1`$ exactly.
 - **fplll's proved LLL as a fixpoint.** `fplll -a lll -m proved` runs the L² algorithm [NS09] at
   the precision for which its theorem guarantees the result, and changes a basis only where it
   finds $`|\mu_{ij}| > \eta`$ or Lovász' condition violated. A $`\delta`$-LLL-reduced output comes
