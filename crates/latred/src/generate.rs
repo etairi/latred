@@ -4,8 +4,11 @@
 //! generators produce bases of the same shapes for tests, from latred's own random generator, so
 //! their entries differ from `latticegen`'s for the same seed.
 
+use num_bigint::{BigInt, BigUint, Sign};
+use num_traits::ToPrimitive;
+
 use crate::rng::Rng;
-use crate::{Error, IntMatrix, Result};
+use crate::{BigMatrix, Error, IntMatrix, Result};
 
 /// A q-ary basis in the layout of `latticegen q n k q q`: the first $`n - k`$ rows are
 /// $`[\mathbf{I}_{n-k} \mid \mathbf{A}]`$ with the entries of $`\mathbf{A}`$ uniform in
@@ -33,6 +36,60 @@ pub fn qary(n: usize, k: usize, q: i64, seed: u64) -> Result<IntMatrix> {
         b.set(j, j, q);
     }
     Ok(b)
+}
+
+/// [`qary`] for a modulus of any size, as a [`BigMatrix`].
+///
+/// For $`q < 2^{63}`$ it returns the entries of [`qary`] with the same seed. For larger moduli
+/// the entries of $`\mathbf{A}`$ are uniform in $`[0, q)`$ as well, drawn by rejection from
+/// random 64-bit words.
+pub fn qary_big(n: usize, k: usize, q: &BigInt, seed: u64) -> Result<BigMatrix> {
+    if k > n {
+        return Err(Error::Shape(format!("k = {k} exceeds n = {n}")));
+    }
+    let Some(qu) = q.to_biguint().filter(|q| *q >= BigUint::from(2u8)) else {
+        return Err(Error::Shape(format!("q = {q} must be at least 2")));
+    };
+    let mut rng = Rng::new(seed);
+    let m = n - k;
+    let mut b = BigMatrix::zeros(n, n);
+    for i in 0..m {
+        b.set(i, i, BigInt::from(1));
+        for j in m..n {
+            let a = match qu.to_u64() {
+                Some(q64) => BigUint::from(rng.below(q64)),
+                None => below_big(&mut rng, &qu),
+            };
+            b.set(i, j, BigInt::from_biguint(Sign::Plus, a));
+        }
+    }
+    for j in m..n {
+        b.set(j, j, q.clone());
+    }
+    Ok(b)
+}
+
+/// A uniform integer in `0..q`, for `q` beyond 64 bits: random words for the bits of `q`, the top
+/// one masked, until the result is below `q` (at most two draws on average).
+fn below_big(rng: &mut Rng, q: &BigUint) -> BigUint {
+    let bits = q.bits();
+    let words = bits.div_ceil(64) as usize;
+    let top = bits - 64 * (words as u64 - 1);
+    loop {
+        let mut digits: Vec<u64> = (0..words).map(|_| rng.next_u64()).collect();
+        if top < 64 {
+            digits[words - 1] &= (1u64 << top) - 1;
+        }
+        let x = BigUint::from_slice(
+            &digits
+                .iter()
+                .flat_map(|d| [*d as u32, (*d >> 32) as u32])
+                .collect::<Vec<u32>>(),
+        );
+        if x < *q {
+            return x;
+        }
+    }
 }
 
 /// A random unimodular transformation applied to the rows of `b`: `steps` random row operations

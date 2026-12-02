@@ -3,7 +3,7 @@
 use latred::lll::{Params, reduce, reduce_big};
 use latred::rng::Rng;
 use latred::verify::{LllConditions, lll_report_exact_big};
-use latred::{BigInt, BigMatrix, IntMatrix};
+use latred::{BigInt, BigMatrix, IntMatrix, generate};
 
 /// A random integer of exactly `bits` bits (at least 1), of either sign when `signed`.
 fn random_big(rng: &mut Rng, bits: u64, signed: bool) -> BigInt {
@@ -181,4 +181,49 @@ fn without_the_transformation() {
     assert_eq!(red.transform.nrows(), 0);
     let with = reduce_big(&b, &Params::default()).unwrap();
     assert_eq!(red.basis, with.basis);
+}
+
+#[test]
+fn qary_generator_for_any_modulus() {
+    // Below 2^63 the entries are those of `generate::qary` with the same seed.
+    let small = generate::qary_big(12, 5, &BigInt::from(1031), 7).unwrap();
+    assert_eq!(
+        small,
+        BigMatrix::from(generate::qary(12, 5, 1031, 7).unwrap())
+    );
+    for q in [
+        "18446744073709551557",
+        "170141183460469231731687303715884105727",
+    ] {
+        let q: BigInt = q.parse().unwrap();
+        let (n, k) = (10, 4);
+        let b = generate::qary_big(n, k, &q, 3).unwrap();
+        assert_eq!(b, generate::qary_big(n, k, &q, 3).unwrap());
+        let mut a = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                let x = b.get(i, j);
+                if i < n - k && j >= n - k {
+                    assert!(*x >= BigInt::from(0) && *x < q, "entry {x} outside [0, q)");
+                    a.push(x.clone());
+                } else if i == j {
+                    assert_eq!(
+                        *x,
+                        if i < n - k {
+                            BigInt::from(1)
+                        } else {
+                            q.clone()
+                        }
+                    );
+                } else {
+                    assert_eq!(*x, BigInt::from(0));
+                }
+            }
+        }
+        // All 24 entries below q/2 would have probability 2^-24: the top bits are drawn.
+        assert!(a.iter().any(|x| *x > &q >> 1u32));
+    }
+    let q = BigInt::from(97);
+    assert!(generate::qary_big(4, 2, &BigInt::from(1), 0).is_err());
+    assert!(generate::qary_big(4, 5, &q, 0).is_err());
 }

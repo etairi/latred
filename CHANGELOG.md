@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **q-ary bases with any modulus.** `generate::qary_big` returns the q-ary bases of
+  `generate::qary` as `BigMatrix` for moduli of any size, with the same entries below 2⁶³, and
+  `latred gen qary` takes such moduli. It read the modulus as a 64-bit signed integer before.
+
 ## 0.3.0 (2026-12-02)
 
 latred now reduces bases beyond the range of 64-bit integers and double precision, by repeating

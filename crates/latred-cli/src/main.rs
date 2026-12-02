@@ -24,7 +24,7 @@ use latred::verify::{
     LatticeCheck, LllConditions, LllReport, TransformSource, VerifyOptions, lll_report,
     lll_report_big, lll_report_exact, lll_report_exact_big, verify, verify_big,
 };
-use latred::{BigMatrix, IntMatrix, generate, io};
+use latred::{BigInt, BigMatrix, IntMatrix, generate, io};
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -204,8 +204,8 @@ enum GenKind {
         n: usize,
         /// The number of q-vectors.
         k: usize,
-        /// The modulus.
-        q: i64,
+        /// The modulus, of any size.
+        q: BigInt,
         /// The seed.
         #[arg(long, default_value_t = 0)]
         seed: u64,
@@ -536,11 +536,20 @@ fn run(cli: Cli) -> Result<(Value, bool), String> {
                     reverse,
                 },
         } => {
-            let mut b = generate::qary(n, k, q, seed).map_err(|e| e.to_string())?;
-            if reverse {
-                b.reverse_rows();
+            if let Ok(q) = i64::try_from(&q) {
+                let mut b = generate::qary(n, k, q, seed).map_err(|e| e.to_string())?;
+                if reverse {
+                    b.reverse_rows();
+                }
+                print!("{}", io::format_matrix(&b));
+            } else {
+                let mut b = generate::qary_big(n, k, &q, seed).map_err(|e| e.to_string())?;
+                if reverse {
+                    let rows: Vec<&[BigInt]> = (0..b.nrows()).rev().map(|i| b.row(i)).collect();
+                    b = BigMatrix::from_rows(&rows).map_err(|e| e.to_string())?;
+                }
+                print!("{}", io::format_big_matrix(&b));
             }
-            print!("{}", io::format_matrix(&b));
             Ok((Value::Null, true))
         }
     }

@@ -108,3 +108,18 @@ fn gen_stats_and_verify() {
     std::fs::write(&junk, "[[1 2]").unwrap();
     assert_eq!(latred(&["stats", junk.to_str().unwrap()]).0, 2);
 }
+
+#[test]
+fn gen_qary_with_a_big_modulus() {
+    let q = "18446744073709551557";
+    let (code, text) = latred(&["gen", "qary", "6", "3", q, "--seed", "1"]);
+    assert_eq!(code, 0);
+    let b = io::parse_basis(&text).unwrap().into_big();
+    assert_eq!(b, generate::qary_big(6, 3, &q.parse().unwrap(), 1).unwrap());
+    let (code, text) = latred(&["gen", "qary", "6", "3", q, "--seed", "1", "--reverse"]);
+    assert_eq!(code, 0);
+    let r = io::parse_basis(&text).unwrap().into_big();
+    for i in 0..6 {
+        assert_eq!(r.row(i), b.row(5 - i));
+    }
+}
