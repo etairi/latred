@@ -26,8 +26,11 @@
 
 use faer::{Accum, Mat, MatRef, Par};
 use num_bigint::BigInt;
+use num_traits::ToPrimitive;
 use rayon::prelude::*;
 
+use crate::dd::Dd;
+use crate::i256::I256;
 use crate::lll::dense;
 use crate::{Error, Result};
 
@@ -103,7 +106,20 @@ pub(crate) trait Int: Out + PartialEq + std::fmt::Debug {
     /// The width, for messages.
     const BITS: u32;
     fn from_i64(x: i64) -> Self;
-    fn to_i128(self) -> i128;
+    /// The integer if it fits in 128 bits.
+    fn try_to_i128(self) -> Option<i128>;
+    /// The bit length of the absolute value, 0 for zero.
+    fn bits(self) -> u32;
+    /// The remainder modulo `p` > 0, in `0..p`.
+    fn rem_u64(self, p: u64) -> u64;
+    /// The integer as a double-double number, exact below $`2^{106}`$.
+    fn to_dd(self) -> Dd;
+    /// The integer as a [`BigInt`].
+    fn to_big(self) -> BigInt;
+    /// The integer `x` if it fits.
+    fn from_big(x: &BigInt) -> Option<Self>;
+    /// `self` times `x`, or `None` on overflow.
+    fn checked_mul_i128(self, x: i128) -> Option<Self>;
     fn to_f64(self) -> f64;
     fn is_negative(self) -> bool;
     fn checked_add(self, other: Self) -> Option<Self>;
@@ -129,8 +145,26 @@ impl Int for i64 {
     fn from_i64(x: i64) -> i64 {
         x
     }
-    fn to_i128(self) -> i128 {
-        self as i128
+    fn try_to_i128(self) -> Option<i128> {
+        Some(self as i128)
+    }
+    fn bits(self) -> u32 {
+        64 - self.unsigned_abs().leading_zeros()
+    }
+    fn rem_u64(self, p: u64) -> u64 {
+        (self as i128).rem_euclid(p as i128) as u64
+    }
+    fn to_dd(self) -> Dd {
+        Dd::from_i128(self as i128)
+    }
+    fn to_big(self) -> BigInt {
+        BigInt::from(self)
+    }
+    fn from_big(x: &BigInt) -> Option<i64> {
+        x.to_i64()
+    }
+    fn checked_mul_i128(self, x: i128) -> Option<i64> {
+        i64::try_from(x).ok().and_then(|x| self.checked_mul(x))
     }
     fn to_f64(self) -> f64 {
         self as f64
@@ -168,8 +202,26 @@ impl Int for i128 {
     fn from_i64(x: i64) -> i128 {
         x as i128
     }
-    fn to_i128(self) -> i128 {
-        self
+    fn try_to_i128(self) -> Option<i128> {
+        Some(self)
+    }
+    fn bits(self) -> u32 {
+        128 - self.unsigned_abs().leading_zeros()
+    }
+    fn rem_u64(self, p: u64) -> u64 {
+        self.rem_euclid(p as i128) as u64
+    }
+    fn to_dd(self) -> Dd {
+        Dd::from_i128(self)
+    }
+    fn to_big(self) -> BigInt {
+        BigInt::from(self)
+    }
+    fn from_big(x: &BigInt) -> Option<i128> {
+        x.to_i128()
+    }
+    fn checked_mul_i128(self, x: i128) -> Option<i128> {
+        self.checked_mul(x)
     }
     fn to_f64(self) -> f64 {
         self as f64
@@ -200,6 +252,138 @@ impl Int for i128 {
     fn overflow(what: &str) -> Error {
         overflow128(what)
     }
+}
+
+impl Out for I256 {
+    fn from_i128(x: i128, _: &str) -> Result<I256> {
+        Ok(I256::from_i128(x))
+    }
+    #[inline]
+    fn mac(&mut self, x: i64, y: i64) {
+        *self = self
+            .checked_add(I256::from_i128(x as i128 * y as i128))
+            .expect("a 256-bit sum of 128-bit products");
+    }
+}
+
+impl Int for I256 {
+    const BITS: u32 = 256;
+    fn from_i64(x: i64) -> I256 {
+        I256::from_i128(x as i128)
+    }
+    fn try_to_i128(self) -> Option<i128> {
+        I256::try_to_i128(self)
+    }
+    fn bits(self) -> u32 {
+        I256::bits(self)
+    }
+    fn rem_u64(self, p: u64) -> u64 {
+        I256::rem_u64(self, p)
+    }
+    fn to_dd(self) -> Dd {
+        I256::to_dd(self)
+    }
+    fn to_big(self) -> BigInt {
+        I256::to_big(self)
+    }
+    fn from_big(x: &BigInt) -> Option<I256> {
+        I256::from_big(x)
+    }
+    fn checked_mul_i128(self, x: i128) -> Option<I256> {
+        I256::checked_mul_i128(self, x)
+    }
+    fn to_f64(self) -> f64 {
+        I256::to_f64(self)
+    }
+    fn is_negative(self) -> bool {
+        I256::is_negative(self)
+    }
+    fn checked_add(self, other: I256) -> Option<I256> {
+        I256::checked_add(self, other)
+    }
+    fn checked_sub(self, other: I256) -> Option<I256> {
+        I256::checked_sub(self, other)
+    }
+    fn try_from_i128(x: i128) -> Option<I256> {
+        Some(I256::from_i128(x))
+    }
+    fn mul(
+        a: &[i64],
+        b: &[I256],
+        m: usize,
+        k: usize,
+        p: usize,
+        out: &mut [I256],
+        shape: Shape,
+    ) -> Result<()> {
+        mul_256(a, b, m, k, p, out, shape)
+    }
+    fn overflow(what: &str) -> Error {
+        overflow256(what)
+    }
+}
+
+/// The overflow error for `what` in a 256-bit reduction.
+pub(crate) fn overflow256(what: &str) -> Error {
+    Error::Overflow(format!("{what} does not fit in 256 bits"))
+}
+
+/// `out` = `a` · `b` for a 64-bit left factor and a 256-bit right factor, exactly: the right
+/// factor is split into balanced digits of $`s`$ bits with $`k \max|a| \, 2^{s-1} < 2^{126}`$,
+/// so that every product of the left factor with one digit matrix is exact in 128-bit
+/// integers, and the products are combined from the top digit down with checked 256-bit
+/// arithmetic. Fails with [`Error::Overflow`] when an entry of the result does not fit.
+pub(crate) fn mul_256(
+    a: &[i64],
+    b: &[I256],
+    m: usize,
+    k: usize,
+    p: usize,
+    out: &mut [I256],
+    shape: Shape,
+) -> Result<()> {
+    debug_assert!(a.len() == m * k && b.len() == k * p && out.len() == m * p);
+    let a_max = max_abs(a);
+    if a_max == 0 || k == 0 {
+        out.fill(I256::ZERO);
+        return Ok(());
+    }
+    // lg bounds k a_max, and k a_max 2^(s-1) < 2^(lg + s - 1) <= 2^126.
+    let lg = 128 - ((k as u128) * (a_max as u128)).leading_zeros();
+    let s = 127u32.saturating_sub(lg).min(62);
+    if s < MIN_DIGIT_BITS {
+        return Err(overflow256("a factor of an integer matrix product"));
+    }
+    let bits = b.iter().map(|x| x.bits()).max().unwrap_or(0);
+    let count = (bits as usize + 1).div_ceil(s as usize).max(1);
+    // digits[i * count + t]: digit t of entry i.
+    let mut digits = vec![0i64; b.len() * count];
+    digits
+        .par_chunks_mut(count)
+        .zip(b.par_iter())
+        .for_each(|(dst, x)| {
+            let (limbs, negative) = x.limbs();
+            balanced_digits_limbs(&limbs, negative, s, dst);
+        });
+    let mut acc = vec![I256::ZERO; m * p];
+    let mut plane = vec![0i64; k * p];
+    let mut prod = vec![0i128; m * p];
+    for t in (0..count).rev() {
+        plane
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, d)| *d = digits[i * count + t]);
+        mul_into(a, &plane, m, k, p, &mut prod, shape)?;
+        acc.par_iter_mut().zip(&prod).try_for_each(|(x, &v)| {
+            *x = x
+                .checked_mul_i128(1i128 << s)
+                .and_then(|y| y.checked_add(I256::from_i128(v)))
+                .ok_or_else(|| overflow256("an entry of an integer matrix product"))?;
+            Ok::<(), Error>(())
+        })?;
+    }
+    out.copy_from_slice(&acc);
+    Ok(())
 }
 
 /// The structure of the left factor.
@@ -329,6 +513,12 @@ pub(crate) fn mul_big(
 /// $`[-2^{s-1}, 2^{s-1}]`$, into `out`, which must have room for all of them.
 fn balanced_digits(x: &BigInt, s: u32, out: &mut [i64]) {
     let (sign, limbs) = x.to_u64_digits();
+    balanced_digits_limbs(&limbs, sign == num_bigint::Sign::Minus, s, out);
+}
+
+/// [`balanced_digits`] of the integer with absolute value `limbs` (least significant first) and
+/// the given sign.
+fn balanced_digits_limbs(limbs: &[u64], negative: bool, s: u32, out: &mut [i64]) {
     let mask = (1u64 << s) - 1;
     let half = 1i64 << (s - 1);
     let mut carry = 0i64;
@@ -346,11 +536,7 @@ fn balanced_digits(x: &BigInt, s: u32, out: &mut [i64]) {
             v -= 1 << s;
             carry = 1;
         }
-        *d = if sign == num_bigint::Sign::Minus {
-            -v
-        } else {
-            v
-        };
+        *d = if negative { -v } else { v };
     }
     debug_assert_eq!(carry, 0, "not enough digits");
 }

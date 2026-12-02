@@ -189,6 +189,10 @@ pub(crate) struct Segment {
     /// transformations, so that their products with the long vectors of the basis stay within
     /// reach of its global step; the next iteration continues the reduction.
     pub cap: f64,
+    /// Whether a size-reduction coefficient beyond $`2^{53}`$ stops a capped reduction as the
+    /// cap does, instead of failing: in 256-bit reductions, whose segments can span Gram–Schmidt
+    /// norms that far apart, the exact size reduction of the next global step takes over.
+    pub soft: bool,
     /// The column of the R-factor before a size reduction, restored when the cap stops it.
     saved: Vec<f64>,
     /// The transformation in double precision, rows of `stride` entries, until `wide`.
@@ -321,7 +325,16 @@ impl Segment {
             {
                 self.counters.candidates += 1;
             }
-            let x = coefficient(col[i], lo[i * w + i], self.inv[i])?;
+            let x = match coefficient(col[i], lo[i * w + i], self.inv[i]) {
+                // Beyond the range of doubles in a soft segment: it stops here, as at the cap,
+                // with the column restored.
+                Err(KernelError::LargeCoefficient) if capped && self.soft => {
+                    col[..=k].copy_from_slice(&self.saved[..=k]);
+                    self.coef.clear();
+                    return Err(KernelError::Capped);
+                }
+                res => res?,
+            };
             if x == 0.0 {
                 continue;
             }

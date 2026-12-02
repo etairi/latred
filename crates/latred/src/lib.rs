@@ -17,6 +17,7 @@ pub mod dd;
 mod error;
 pub mod generate;
 pub mod gso;
+mod i256;
 mod intmul;
 pub mod io;
 pub mod lll;

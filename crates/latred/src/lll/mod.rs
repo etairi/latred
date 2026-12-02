@@ -76,6 +76,7 @@
 #[cfg(test)]
 mod bench;
 pub(crate) mod dense;
+mod fixed;
 mod global;
 mod lift;
 mod local;
@@ -86,6 +87,9 @@ mod qr;
 use std::time::{Duration, Instant};
 
 use faer::{Mat, Par};
+use num_bigint::BigInt;
+use num_integer::Integer;
+use num_traits::{Signed, ToPrimitive, Zero};
 use rayon::prelude::*;
 
 use crate::intmul::{Int, Shape};
@@ -465,13 +469,13 @@ fn reduce_ordered(
 
 /// Reduces the basis with the row-major n × d 128-bit `entries`, in 128-bit integers and with
 /// the same attempts as [`reduce_ordered`] after an overflow, in the given order.
-fn reduce_wide(
-    entries: Vec<i128>,
+fn reduce_wide<I: Int>(
+    entries: Vec<I>,
     n: usize,
     d: usize,
     params: &Params,
     on_iteration: &mut dyn FnMut(&Iteration<'_>),
-) -> Result<Raw<i128>> {
+) -> Result<Raw<I>> {
     let mut inner = params.clone();
     inner.segment = match params.segment {
         0 => auto_segment(n),
@@ -481,7 +485,7 @@ fn reduce_wide(
     let (mut careful, mut attempts) = (false, 0);
     let mut raw = loop {
         attempts += 1;
-        let driver = Driver::<i128>::from_entries(entries.clone(), n, d, &inner, careful);
+        let driver = Driver::<I>::from_entries(entries.clone(), n, d, &inner, careful);
         match driver.run_raw(on_iteration) {
             // As in `reduce_ordered`: out of precision, or the 64-bit transformation of a global
             // step overflowed, so again with double-double R-factors wherever the double ones may
@@ -558,6 +562,11 @@ struct Driver<'p, I: Int> {
     /// times faster. Where it did not, as with 58-bit moduli, the vectors
     /// grew until the coefficients of the global step left their range.
     careful: bool,
+    /// The precision in bits of the last R-factor: 53 in double, 106 in double-double, more in
+    /// fixed point (see [`qr::r_factor_precise`]).
+    precision: u32,
+    /// The precision that the next fixed-point R-factor of a 256-bit reduction starts from.
+    ladder_start: u32,
 }
 
 /// Runs `f` and adds its time to `slot`.
@@ -577,7 +586,7 @@ fn identity<T: Copy + Default>(n: usize, one: T) -> Vec<T> {
 }
 
 /// The output of a [`Driver`] in its own integers, see [`Driver::finish_raw`].
-struct Raw<I> {
+pub(super) struct Raw<I> {
     /// Row-major n × d.
     basis: Vec<I>,
     /// Row-major n × n, or empty without [`Params::transform`].
@@ -635,6 +644,8 @@ impl<'p, I: Int> Driver<'p, I> {
             perm: Vec::new(),
             precise: false,
             careful,
+            precision: 53,
+            ladder_start: 106,
         }
         .with_head()
     }
@@ -665,7 +676,11 @@ impl<'p, I: Int> Driver<'p, I> {
         let raw = self.run_raw(on_iteration)?;
         let narrow = |v: Vec<I>, what: &str| -> Result<Vec<i64>> {
             v.into_iter()
-                .map(|x| i64::try_from(x.to_i128()).map_err(|_| intmul::overflow(what)))
+                .map(|x| {
+                    x.try_to_i128()
+                        .and_then(|v| i64::try_from(v).ok())
+                        .ok_or_else(|| intmul::overflow(what))
+                })
                 .collect()
         };
         let basis = narrow(raw.basis, "an entry of the reduced basis")?;
@@ -693,7 +708,19 @@ impl<'p, I: Int> Driver<'p, I> {
         let n = self.n;
         if n >= 2 {
             self.qr_step()?;
-            self.check_rank()?;
+            // At the precision of the R-factor in 256-bit reductions, in double precision
+            // otherwise, as before them.
+            let precision = if I::BITS > 128 { self.precision } else { 53 };
+            match self.check_rank(precision) {
+                // In 256-bit integers, a basis that double precision cannot tell apart gets
+                // R-factors from the precision ladder (see `qr_step`).
+                Err(Error::Precision(_)) if I::BITS > 128 => {
+                    self.precise = true;
+                    self.r_factor_dd()?;
+                    self.check_rank(self.precision)?;
+                }
+                res => res?,
+            }
             let iterations = self.iterate(on_iteration)?;
             return Ok(self.finish_raw(iterations));
         }
@@ -755,10 +782,13 @@ impl<'p, I: Int> Driver<'p, I> {
             d,
             precise,
             careful,
+            precision,
+            ladder_start,
             ..
         } = self;
         timed(&mut timings.qr, || {
             qr.r_factor_skip(basis, *head, r)?;
+            *precision = 53;
             // 128-bit reductions meet vectors far longer than their Gram-Schmidt norms, whose
             // decomposition in double precision can have few correct digits. After an iteration
             // without progress, and in the careful attempt wherever the error bound allows it,
@@ -767,7 +797,15 @@ impl<'p, I: Int> Driver<'p, I> {
                 && (*precise
                     || (*careful && qr::error_bound(basis, *n, *d, *head, r) > CAREFUL_TOLERANCE))
             {
-                qr::r_factor_dd(basis, *n, *d, *head, r)?;
+                *precision = if I::BITS > 128 {
+                    let (used, next) =
+                        qr::r_factor_precise(basis, *n, *d, *head, r, *ladder_start)?;
+                    *ladder_start = next;
+                    used
+                } else {
+                    qr::r_factor_dd(basis, *n, *d, *head, r)?;
+                    106
+                };
             }
             Ok(())
         })
@@ -776,11 +814,7 @@ impl<'p, I: Int> Driver<'p, I> {
     /// The largest bit length of the entries of the basis, a measure of the progress of 128-bit
     /// reductions, whose iterations can shorten the vectors without changing the potential.
     fn entry_bits(&self) -> u32 {
-        self.basis
-            .iter()
-            .map(|x| 128 - x.to_i128().unsigned_abs().leading_zeros())
-            .max()
-            .unwrap_or(0)
+        self.basis.iter().map(|x| x.bits()).max().unwrap_or(0)
     }
 
     /// Rejects bases with a Gram–Schmidt norm within rounding errors of zero, with the criterion
@@ -792,7 +826,12 @@ impl<'p, I: Int> Driver<'p, I> {
     /// so the rounding errors of a row are measured against the norm of those coordinates. For a
     /// q-ary basis with its q-vectors first, that is the norm of a coordinate vector, whereas the
     /// whole row has norm about $`q\sqrt{n/6}`$.
-    fn check_rank(&self) -> Result<()> {
+    fn check_rank(&self, precision: u32) -> Result<()> {
+        let eps = if precision <= 53 {
+            f64::EPSILON
+        } else {
+            f64::from(2 - precision as i32).exp2()
+        };
         let (n, d, h) = (self.n, self.d, self.head);
         let degenerate = (h..n).any(|i| {
             let row = &self.basis[i * d + h..(i + 1) * d];
@@ -801,7 +840,7 @@ impl<'p, I: Int> Driver<'p, I> {
                 .map(|&x| x.to_f64() * x.to_f64())
                 .sum::<f64>()
                 .sqrt();
-            self.r[(i, i)] <= 16.0 * n as f64 * f64::EPSILON * norm
+            self.r[(i, i)] <= 16.0 * n as f64 * eps * norm
         });
         if !degenerate {
             return Ok(());
@@ -810,11 +849,7 @@ impl<'p, I: Int> Driver<'p, I> {
         let mut rng = Rng::new(RANK_SEED);
         for _ in 0..RANK_PRIMES {
             let p = random_prime(&mut rng);
-            let entries = self
-                .basis
-                .iter()
-                .map(|x| x.to_i128().rem_euclid(i128::from(p)) as i64)
-                .collect();
+            let entries = self.basis.iter().map(|x| x.rem_u64(p) as i64).collect();
             let b = IntMatrix::from_vec(n, d, entries).expect("n x d entries");
             if rank_mod(&b, p) == n {
                 return Err(Error::Precision(
@@ -839,7 +874,8 @@ impl<'p, I: Int> Driver<'p, I> {
                 self.qr_step()?;
             }
             offset = if offset == 0 { ell / 2 } else { 0 };
-            if self.local_step(offset, ell)? {
+            let changed = self.local_step(offset, ell)?;
+            if changed {
                 self.update_r_after_local(offset, ell)?;
             }
             self.global_step()?;
@@ -915,6 +951,7 @@ impl<'p, I: Int> Driver<'p, I> {
                     let w = ell.min(n - a);
                     seg.reset(w);
                     seg.cap = Self::transformation_cap();
+                    seg.soft = I::BITS > 128;
                     for c in 0..w {
                         seg.r[c * w..(c + 1) * w].copy_from_slice(&r.col_as_slice(a + c)[a..a + w]);
                     }
@@ -983,7 +1020,15 @@ impl<'p, I: Int> Driver<'p, I> {
     /// one too. Where the coefficients still leave the range of a 64-bit transformation, the step
     /// is Seysen's with a 128-bit one ([`global_step_wide`](Self::global_step_wide)).
     fn global_step(&mut self) -> Result<()> {
-        self.global_step_with(self.p.global_step)
+        match self.global_step_with(self.p.global_step) {
+            // In 256-bit integers, a step beyond the range of the R-factor in doubles is a size
+            // reduction on the fixed-point one.
+            Err(Error::Precision(_) | Error::Overflow(_)) if I::BITS > 128 => {
+                self.precise_size_reduction()?;
+                self.qr_step()
+            }
+            res => res,
+        }
     }
 
     /// The global step with the reduction `kind`, which the final check sets to Seysen's, as
@@ -1061,7 +1106,16 @@ impl<'p, I: Int> Driver<'p, I> {
     fn r_factor_dd(&mut self) -> Result<()> {
         let (n, d, h) = (self.n, self.d, self.head);
         let t = Instant::now();
-        let res = qr::r_factor_dd(&self.basis, n, d, h, &mut self.r);
+        let res = if I::BITS > 128 {
+            qr::r_factor_precise(&self.basis, n, d, h, &mut self.r, self.ladder_start).map(
+                |(used, next)| {
+                    self.precision = used;
+                    self.ladder_start = next;
+                },
+            )
+        } else {
+            qr::r_factor_dd(&self.basis, n, d, h, &mut self.r).map(|()| self.precision = 106)
+        };
         self.timings.qr += t.elapsed();
         res
     }
@@ -1094,9 +1148,50 @@ impl<'p, I: Int> Driver<'p, I> {
         let block = r.as_mut().submatrix_mut(h, h, n - h, n - h);
         let wb = &mut w_wide[h * n + h..];
         timed(&mut timings.global, || {
-            global::seysen(block, wb, n, &block_ranges.1, *par, global::WIDER)
+            let bound = if I::BITS > 128 {
+                global::WIDEST
+            } else {
+                global::WIDER
+            };
+            global::seysen(block, wb, n, &block_ranges.1, *par, bound)
         })?;
         self.apply_global(true)
+    }
+
+    /// Size reduction of the vectors after the head among themselves on the R-factor in fixed
+    /// point (see [`qr::r_factor_fixed`]), at the precision of the last decomposition plus a
+    /// margin and at least double-double, with the same row operations on the basis and on
+    /// $`\mathbf{U}`$, all exact. The global step of 256-bit reductions where Seysen's
+    /// reduction on the R-factor in doubles fails: its coefficients are only as accurate as
+    /// those doubles, about $`2^{-53}`$ of themselves, whereas these are exact roundings. The
+    /// caller recomputes the R-factor.
+    fn precise_size_reduction(&mut self) -> Result<()> {
+        let (n, d, h) = (self.n, self.d, self.head);
+        let t = Instant::now();
+        let precision = self.precision.max(106) + 20;
+        let (mut rr, _) = qr::r_factor_fixed(&self.basis, n, d, h, precision);
+        let m = n - h;
+        for i in 1..m {
+            for j in (0..i).rev() {
+                let c = round_div(&rr[j * m + i], &rr[j * m + j]);
+                if c.is_zero() {
+                    continue;
+                }
+                for k in 0..=j {
+                    let t = &c * &rr[k * m + j];
+                    rr[k * m + i] -= t;
+                }
+                let ci = c
+                    .to_i128()
+                    .ok_or_else(|| I::overflow("a size-reduction coefficient"))?;
+                sub_multiple(&mut self.basis, h + i, h + j, ci, d)?;
+                if self.p.transform {
+                    sub_multiple(&mut self.transform, h + i, h + j, ci, n)?;
+                }
+            }
+        }
+        self.timings.global_update += t.elapsed();
+        Ok(())
     }
 
     /// Reduces the vectors after the head against it: their coordinate $`i`$ modulo $`c_i`$,
@@ -1108,8 +1203,14 @@ impl<'p, I: Int> Driver<'p, I> {
         if h == 0 {
             return Ok(());
         }
-        // The head's entries are those of the input, so they fit in 64 bits.
-        let c: Vec<i128> = (0..h).map(|i| self.basis[i * d + i].to_i128()).collect();
+        // The head's entries fit in 128 bits (see `detect_head`).
+        let c: Vec<i128> = (0..h)
+            .map(|i| {
+                self.basis[i * d + i]
+                    .try_to_i128()
+                    .expect("a head entry of 128 bits")
+            })
+            .collect();
         // The quotient k with x - k c in [-|c|/2, |c|/2), without doubling x.
         let quot = |x: i128, ci: i128| -> i128 {
             let a = ci.abs();
@@ -1119,7 +1220,17 @@ impl<'p, I: Int> Driver<'p, I> {
         };
         let reduce = |row: &mut [I], mut urow: Option<&mut [I]>| -> Result<()> {
             for i in 0..h {
-                let x = row[i].to_i128();
+                let Some(x) = row[i].try_to_i128() else {
+                    // An entry beyond 128 bits, in a 256-bit reduction.
+                    let (k, rem) = quot_big(&row[i].to_big(), c[i]);
+                    row[i] = I::try_from_i128(rem).expect("a remainder modulo a 128-bit entry");
+                    if let Some(u) = urow.as_deref_mut() {
+                        u[i] = I::from_big(&k)
+                            .and_then(|k| u[i].checked_sub(k))
+                            .ok_or_else(|| I::overflow("an entry of the transformation"))?;
+                    }
+                    continue;
+                };
                 let k = quot(x, c[i]);
                 if k == 0 {
                     continue;
@@ -1257,12 +1368,33 @@ impl<'p, I: Int> Driver<'p, I> {
             if self.p.global_step == GlobalStep::SizeReduction {
                 self.global_step_with(GlobalStep::Seysen)?;
             }
-            for dd in [false, true] {
+            // Passes 0, 1 and 2: double, double-double, and in 256-bit reductions fixed point at
+            // the precision that brings the estimate within a quarter of the tolerance.
+            for pass in 0..3 {
+                let dd = pass > 0;
                 // The R-factor and the estimate of its rounding errors.
-                let r_err = if dd {
+                let r_err = if pass == 2 {
+                    // The estimate scales with the unit roundoff: 2^-52 in `error_bound`.
+                    let e64 = qr::error_bound(&self.basis, n, d, h, &self.r) / DD_RATIO;
+                    let bits = 52.0 + (4.0 * e64 / FINAL_TOLERANCE).log2().ceil();
+                    let precision = (bits.max(120.0) as u32).min(qr::MAX_PRECISION);
+                    qr::r_factor_big(&self.basis, n, d, h, &mut self.r, precision)?;
+                    let e = qr::error_bound(&self.basis, n, d, h, &self.r)
+                        * f64::from(52 - precision as i32).exp2();
+                    if e > FINAL_TOLERANCE {
+                        return Err(Error::Precision(format!(
+                            "the final check needs more than {precision} bits of precision: the \
+                             R-factor may be off by {e:.1e} of a diagonal entry"
+                        )));
+                    }
+                    e
+                } else if dd {
                     qr::r_factor_dd(&self.basis, n, d, h, &mut self.r)?;
                     let e = qr::error_bound(&self.basis, n, d, h, &self.r) * DD_RATIO;
                     if e > FINAL_TOLERANCE {
+                        if I::BITS > 128 {
+                            continue;
+                        }
                         return Err(Error::Precision(format!(
                             "the final check needs more than double-double precision: the \
                              R-factor may be off by {e:.1e} of a diagonal entry"
@@ -1299,6 +1431,7 @@ impl<'p, I: Int> Driver<'p, I> {
                     if !dd {
                         continue;
                     }
+                    // Double-double or fixed point: decided as computed.
                     if mu + err > ETA || margin < 0.0 {
                         return Ok(false);
                     }
@@ -1307,7 +1440,7 @@ impl<'p, I: Int> Driver<'p, I> {
                 self.reduce_head()?;
                 return Ok(true);
             }
-            unreachable!("the double-double pass decides")
+            unreachable!("the last pass decides or fails")
         })();
         self.timings.finish += t.elapsed();
         res
@@ -1461,11 +1594,17 @@ fn apply_rows_wide<I: Int>(
     cols: usize,
 ) -> Result<Vec<I>> {
     const LIMIT: f64 = 85_070_591_730_234_615_865_843_651_857_942_052_864.0; // 2^126
+    if I::BITS > 128 {
+        return apply_rows_checked(w, changed, m, n, lo, cols);
+    }
     let rows: Vec<Vec<I>> = changed
         .par_iter()
         .map(|&c| {
             let row = &m[c * cols..(c + 1) * cols];
-            let mut exact: Vec<i128> = row.iter().map(|x| x.to_i128()).collect();
+            let mut exact: Vec<i128> = row
+                .iter()
+                .map(|x| x.try_to_i128().expect("128-bit entries"))
+                .collect();
             let mut approx: Vec<f64> = row.iter().map(|x| x.to_f64()).collect();
             let mut size: Vec<f64> = approx.iter().map(|x| x.abs()).collect();
             let mut terms = 1usize;
@@ -1482,7 +1621,7 @@ fn apply_rows_wide<I: Int>(
                     .zip(&mut size)
                     .zip(&m[k * cols..(k + 1) * cols])
                 {
-                    let yi = y.to_i128();
+                    let yi = y.try_to_i128().expect("128-bit entries");
                     *e = e.wrapping_add(x.wrapping_mul(yi));
                     let p = xf * yi as f64;
                     *a += p;
@@ -1511,6 +1650,77 @@ fn apply_rows_wide<I: Int>(
     Ok(rows.concat())
 }
 
+/// Row `i` minus `c` times row `j` of the row-major matrix `m` with `cols` columns, checked.
+fn sub_multiple<I: Int>(m: &mut [I], i: usize, j: usize, c: i128, cols: usize) -> Result<()> {
+    for col in 0..cols {
+        let y = m[j * cols + col];
+        let x = m[i * cols + col];
+        m[i * cols + col] = y
+            .checked_mul_i128(c)
+            .and_then(|t| x.checked_sub(t))
+            .ok_or_else(|| I::overflow("an entry of a size-reduced vector"))?;
+    }
+    Ok(())
+}
+
+/// The nearest integer to `a / b` for `b` > 0, halves away from zero.
+fn round_div(a: &BigInt, b: &BigInt) -> BigInt {
+    let two_a: BigInt = a << 1u32;
+    let q = (two_a.abs() + b).div_floor(&(b << 1u32));
+    if a.sign() == num_bigint::Sign::Minus {
+        -q
+    } else {
+        q
+    }
+}
+
+/// [`apply_rows_wide`] with checked arithmetic in the integers `I`, for those wider than 128
+/// bits, whose products with 128-bit coefficients stay far from overflow.
+fn apply_rows_checked<I: Int>(
+    w: &[i128],
+    changed: &[usize],
+    m: &[I],
+    n: usize,
+    lo: usize,
+    cols: usize,
+) -> Result<Vec<I>> {
+    let rows: Vec<Vec<I>> = changed
+        .par_iter()
+        .map(|&c| {
+            let mut row = m[c * cols..(c + 1) * cols].to_vec();
+            for k in lo..c {
+                let x = w[c * n + k];
+                if x == 0 {
+                    continue;
+                }
+                for (e, &y) in row.iter_mut().zip(&m[k * cols..(k + 1) * cols]) {
+                    *e = y
+                        .checked_mul_i128(x)
+                        .and_then(|t| e.checked_add(t))
+                        .ok_or_else(|| I::overflow("an entry of an integer matrix product"))?;
+                }
+            }
+            Ok(row)
+        })
+        .collect::<Result<_>>()?;
+    Ok(rows.concat())
+}
+
+/// The quotient $`k`$ with $`x - k c \in [-|c|/2, |c|/2)`$ and that remainder, for an `x` of
+/// any size, as `quot` in [`Driver::reduce_head`] computes it for 128-bit ones.
+fn quot_big(x: &BigInt, c: i128) -> (BigInt, i128) {
+    let a = BigInt::from(c.unsigned_abs());
+    let (q, r) = x.div_mod_floor(&a);
+    let k = if BigInt::from(2u8) * &r >= a {
+        q + 1
+    } else {
+        q
+    };
+    let k = if c < 0 { -k } else { k };
+    let rem = x - &k * c;
+    (k, rem.to_i128().expect("a remainder of at most |c|/2"))
+}
+
 /// The head of a basis (row-major n × d): the longest run of first rows that each have a single
 /// nonzero entry, in distinct columns, and the permutation of the coordinates that puts those
 /// columns first, in order, followed by the others. Their Gram–Schmidt vectors are coordinate
@@ -1523,7 +1733,8 @@ fn detect_head<I: Int>(basis: &[I], n: usize, d: usize) -> (usize, Vec<usize>) {
     for row in basis.chunks(d).take(n) {
         let mut nz = row.iter().enumerate().filter(|&(_, &x)| x != I::default());
         match (nz.next(), nz.next()) {
-            (Some((j, _)), None) if !used[j] => {
+            // Its entry must fit in 128 bits, for the head's reduction (see `reduce_head`).
+            (Some((j, x)), None) if !used[j] && x.try_to_i128().is_some() => {
                 used[j] = true;
                 cols.push(j);
             }
@@ -1617,6 +1828,35 @@ mod tests {
     /// A 128-bit reduction whose global step needs a coefficient beyond 2^62 takes it with a
     /// 128-bit transformation: the later vectors are about 2^66 to 2^70 times b_0 plus short
     /// vectors orthogonal to it.
+    #[test]
+    fn reductions_in_256_bits_agree_with_128_bits() {
+        // Where the precision ladder does not start, the 256-bit reduction makes the same
+        // decisions as the 128-bit one, in exact integers either way.
+        use crate::i256::I256;
+        for (n, q, seed) in [(40, 1_000_000_007i64, 1), (64, (1i64 << 50) - 27, 2)] {
+            // With the q-vectors first, as `reduce` puts them.
+            let mut b = crate::generate::qary(n, n / 2, q, seed).unwrap();
+            b.reverse_rows();
+            let entries: Vec<i128> = b.as_slice().iter().map(|&x| i128::from(x)).collect();
+            let p = Params {
+                segment: auto_segment(n),
+                ..Default::default()
+            };
+            let a = Driver::<i128>::from_entries(entries.clone(), n, n, &p, false)
+                .run_raw(&mut |_| {})
+                .unwrap();
+            let wide: Vec<I256> = entries.iter().map(|&x| I256::from_i128(x)).collect();
+            let c = Driver::<I256>::from_entries(wide, n, n, &p, false)
+                .run_raw(&mut |_| {})
+                .unwrap();
+            let narrow =
+                |v: &[I256]| -> Vec<i128> { v.iter().map(|x| x.try_to_i128().unwrap()).collect() };
+            assert_eq!(a.iterations, c.iterations);
+            assert_eq!(a.basis, narrow(&c.basis));
+            assert_eq!(a.transform, narrow(&c.transform));
+        }
+    }
+
     #[test]
     fn wide_global_step() {
         let n = 4;

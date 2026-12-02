@@ -22,9 +22,14 @@ use faer::linalg::qr::no_pivoting::factor::{
 };
 use faer::reborrow::{Reborrow, ReborrowMut};
 use faer::{Accum, Mat, MatMut, Par};
+use num_bigint::{BigInt, Sign};
+use num_traits::ToPrimitive;
+#[cfg(test)]
+use num_traits::Zero;
 use rayon::prelude::*;
 
 use super::dense::matmul;
+use super::fixed;
 use crate::{Error, Result};
 
 /// The panel width.
@@ -479,11 +484,7 @@ pub(crate) fn r_factor_dd<I: Int>(
     let (m, len0) = (n - skip, d - skip);
     // Row j of `a` holds the coordinates after `skip` of basis vector skip + j.
     let mut a: Vec<Dd> = (skip..n)
-        .flat_map(|i| {
-            basis[i * d + skip..(i + 1) * d]
-                .iter()
-                .map(|x| Dd::from_i128(x.to_i128()))
-        })
+        .flat_map(|i| basis[i * d + skip..(i + 1) * d].iter().map(|x| x.to_dd()))
         .collect();
     let rr = householder_rows_dd(&mut a, m, len0)?;
     for j in 0..n {
@@ -542,6 +543,234 @@ pub(crate) fn error_bound<I: Int>(
             16.0 * n as f64 * f64::EPSILON * norm / min_diag
         })
         .fold(0.0, f64::max)
+}
+
+/// The precision, in bits, at which Householder's decomposition of the basis gives the
+/// $`\mu_{ji}`$ to about $`2^{-40}`$, given an R-factor `r` whose diagonal is accurate.
+///
+/// A Householder decomposition with unit roundoff $`2^{-p}`$ is the exact one of a basis whose
+/// vectors moved by a multiple of $`2^{-p} \|\mathbf{b}_i\|`$. A move of $`\mathbf{b}_i`$ turns
+/// the direction of $`\mathbf{b}_i^*`$ by up to that over $`R_{ii}`$, which moves
+/// $`\mu_{ji} = \langle \mathbf{b}_j, \mathbf{b}_i^* \rangle / R_{ii}^2`$ by up to
+/// $`2^{-p} \|\mathbf{b}_j\| \|\mathbf{b}_i\| / R_{ii}^2`$ for every later $`j`$. The errors of
+/// the $`\mu_{ji}`$ measured on a lifted NTRU-like basis with a 128-bit modulus were within a
+/// factor of 5 of $`2^{\lg(\|\mathbf{b}_j\| \|\mathbf{b}_i\| / R_{ii}^2) - p + 4}`$ at 106,
+/// 159, 212 and 265 bits.
+/// The diagonal itself needs only $`\lg(\|\mathbf{b}_i\| / R_{ii})`$ bits and a margin, so it
+/// can come from a decomposition at a lower precision. The norms are those of the coordinates
+/// after `skip`, which are the ones factored.
+pub(crate) fn needed_precision<I: Int>(
+    basis: &[I],
+    n: usize,
+    d: usize,
+    skip: usize,
+    r: &Mat<f64>,
+) -> u32 {
+    let lg_norm: Vec<f64> = (skip..n)
+        .map(|j| {
+            let s: f64 = basis[j * d + skip..(j + 1) * d]
+                .iter()
+                .map(|&x| x.to_f64() * x.to_f64())
+                .sum();
+            0.5 * s.log2()
+        })
+        .collect();
+    let m = n - skip;
+    let mut later = f64::NEG_INFINITY;
+    let mut worst = 0.0f64;
+    for k in (0..m).rev() {
+        let i = skip + k;
+        if later.is_finite() {
+            let rii = r[(i, i)].abs();
+            let lg_r = if rii > 0.0 {
+                rii.log2()
+            } else {
+                f64::NEG_INFINITY
+            };
+            worst = worst.max(later + lg_norm[k] - 2.0 * lg_r);
+        }
+        later = later.max(lg_norm[k]);
+    }
+    let bits = worst + 4.0 + 40.0;
+    if bits.is_finite() {
+        bits.clamp(53.0, MAX_PRECISION as f64).ceil() as u32
+    } else {
+        MAX_PRECISION
+    }
+}
+
+/// The R-factor of the basis at a precision that gives the $`\mu_{ji}`$ to about $`2^{-40}`$:
+/// double-double first, or [`r_factor_big`] at `start` bits when that exceeds 106, then
+/// [`r_factor_big`] at the precision that [`needed_precision`] asks for, again at a higher one
+/// while the new R-factor asks for more, which happens when the diagonal of the previous one was
+/// inaccurate too. Returns the precision used (106 for double-double) and the one to start the
+/// next decomposition from: 106 when this one needed no more, otherwise what it needed plus a
+/// margin, at most the precision it used.
+pub(crate) fn r_factor_precise<I: Int>(
+    basis: &[I],
+    n: usize,
+    d: usize,
+    skip: usize,
+    r: &mut Mat<f64>,
+    start: u32,
+) -> Result<(u32, u32)> {
+    // From the precision of the previous decomposition, where that exceeded double-double: the
+    // bases of one reduction change little from one iteration to the next.
+    let mut used = if start > 106 {
+        r_factor_big(basis, n, d, skip, r, start)?;
+        start
+    } else {
+        r_factor_dd(basis, n, d, skip, r)?;
+        106
+    };
+    loop {
+        let need = needed_precision(basis, n, d, skip, r);
+        if need <= used {
+            // The next decomposition starts from what this one needed.
+            let next = if need <= 106 {
+                106
+            } else {
+                used.min(need + 32)
+            };
+            return Ok((used, next));
+        }
+        if used >= MAX_PRECISION {
+            return Err(Error::Precision(format!(
+                "the R-factor needs more than {MAX_PRECISION} bits of precision"
+            )));
+        }
+        // At least half again as much, so that the ladder ends after a few steps.
+        let next = need.max(used + used / 2).min(MAX_PRECISION);
+        r_factor_big(basis, n, d, skip, r, next)?;
+        used = next;
+    }
+}
+
+/// The largest precision of [`r_factor_big`].
+pub(crate) const MAX_PRECISION: u32 = 8192;
+
+/// Householder reflections on the `m` rows of `a`, each `len0` long, row-major, as in
+/// [`householder_rows_dd`], in fixed point: an entry $`x`$ stands for $`x / 2^f`$ for the
+/// `frac` bits $`f`$. Every dot product is summed exactly and truncated once, every other
+/// operation is truncated to $`2^{-f}`$, so the absolute error of each is at most $`2^{-f}`$.
+/// Returns the upper triangular factor, row-major $`m \times m`$, in the same fixed point.
+#[cfg(test)]
+fn householder_rows_big(a: &mut [BigInt], m: usize, len0: usize, frac: u32) -> Vec<BigInt> {
+    let mut rr = vec![BigInt::ZERO; m * m];
+    for k in 0..m {
+        let (done, rest) = a.split_at_mut((k + 1) * len0);
+        let x = &done[k * len0 + k..];
+        let sq: BigInt = x.iter().map(|t| t * t).sum();
+        let norm = sq.sqrt();
+        let alpha = if x[0].sign() == Sign::Minus {
+            norm
+        } else {
+            -norm
+        };
+        let mut v = x.to_vec();
+        v[0] -= &alpha;
+        // v^T v at scale 2^(2f), kept exact.
+        let vtv: BigInt = v.iter().map(|t| t * t).sum();
+        rr[k * m + k] = alpha;
+        if vtv.is_zero() || k + 1 == m {
+            continue;
+        }
+        rest.par_chunks_mut(len0).for_each(|row| {
+            let y = &mut row[k..];
+            let s: BigInt = v.iter().zip(y.iter()).map(|(p, q)| p * q).sum();
+            // 2 v^T y / v^T v at scale 2^f.
+            let c = (s << (frac + 1)) / &vtv;
+            for (yi, vi) in y.iter_mut().zip(&v) {
+                *yi -= (&c * vi) >> frac;
+            }
+        });
+        for j in k + 1..m {
+            rr[k * m + j] = a[j * len0 + k].clone();
+        }
+    }
+    rr
+}
+
+/// The block of the R-factor after the first `skip` rows and columns, in fixed point with
+/// `precision` bits relative to the largest entry: row-major $`m \times m`$ for
+/// $`m = n - `$ `skip`, entry $`(i, j)`$ standing for $`R_{ij} / 2^f`$, with a nonnegative
+/// diagonal, and the fraction bits $`f`$. See [`r_factor_big`].
+pub(crate) fn r_factor_fixed<I: Int>(
+    basis: &[I],
+    n: usize,
+    d: usize,
+    skip: usize,
+    precision: u32,
+) -> (Vec<BigInt>, u32) {
+    let (m, len0) = (n - skip, d - skip);
+    let top = basis.iter().map(|x| x.bits()).max().unwrap_or(0);
+    // The norms are up to sqrt(len0) times the largest entry, a few bits more.
+    let frac = precision.saturating_sub(top).max(64);
+    let a: Vec<BigInt> = (skip..n)
+        .flat_map(|i| {
+            basis[i * d + skip..(i + 1) * d]
+                .iter()
+                .map(|x| x.to_big() << frac)
+        })
+        .collect();
+    // Limbs for the entries and the norms of the rows, with a sign bit and room to spare.
+    let lg_len = usize::BITS - len0.max(1).leading_zeros();
+    let l = ((top + frac + lg_len + 16) as usize).div_ceil(64);
+    let mut limbs = fixed::to_limbs(&a, l);
+    drop(a);
+    let mut rr = fixed::householder_rows(&mut limbs, m, len0, l, frac);
+    // A nonnegative diagonal: row i negated where its diagonal entry is negative.
+    for i in 0..m {
+        if rr[i * m + i].sign() == Sign::Minus {
+            for x in &mut rr[i * m + i..(i + 1) * m] {
+                *x = -std::mem::take(x);
+            }
+        }
+    }
+    (rr, frac)
+}
+
+/// The R-factor of the basis, row-major n × d, computed in fixed point with `precision` bits
+/// relative to the largest entry and rounded to doubles, for bases beyond double-double (see
+/// [`needed_precision`]): as [`r_factor_dd`] otherwise, with the same layout and signs.
+pub(crate) fn r_factor_big<I: Int>(
+    basis: &[I],
+    n: usize,
+    d: usize,
+    skip: usize,
+    r: &mut Mat<f64>,
+    precision: u32,
+) -> Result<()> {
+    let m = n - skip;
+    let (rr, frac) = r_factor_fixed(basis, n, d, skip, precision);
+    let scale = (-(frac as f64)).exp2();
+    let to_f64 = |x: &BigInt| x.to_f64().unwrap_or(f64::INFINITY) * scale;
+    for j in 0..n {
+        let dst = r.col_as_slice_mut(j);
+        dst.fill(0.0);
+        if j < skip {
+            dst[j] = basis[j * d + j].to_f64().abs();
+            continue;
+        }
+        for (i, x) in dst[..skip].iter_mut().enumerate() {
+            let c = basis[j * d + i].to_f64();
+            *x = if basis[i * d + i].is_negative() {
+                -c
+            } else {
+                c
+            };
+        }
+        let jj = j - skip;
+        for (ii, x) in dst[skip..=j].iter_mut().enumerate() {
+            *x = to_f64(&rr[ii * m + jj]);
+        }
+    }
+    if (skip..n).any(|i| !r[(i, i)].is_finite()) {
+        return Err(Error::Precision(
+            "non-finite value in the R-factor in fixed point".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -747,5 +976,210 @@ mod tests {
         let mut r = Mat::zeros(n, n);
         qr.r_factor(&basis, &mut r).unwrap();
         assert!((0..n).all(|i| r[(i, i)] > 0.0));
+    }
+
+    /// The Gram–Schmidt data of the rows of `basis` (n × d), exactly: the integral Gram–Schmidt
+    /// process [Cohen, Alg. 2.6.7], with $`R_{ii}^2 = d_{i+1} / d_i`$ and
+    /// $`\mu_{ij} = \lambda_{ij} / d_{j+1}`$, rounded to doubles at the end.
+    fn exact_gso(basis: &[i128], n: usize, d: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
+        let row = |i: usize| &basis[i * d..(i + 1) * d];
+        let g: Vec<Vec<BigInt>> = (0..n)
+            .map(|i| {
+                (0..n)
+                    .map(|j| {
+                        row(i)
+                            .iter()
+                            .zip(row(j))
+                            .map(|(&a, &b)| BigInt::from(a) * b)
+                            .sum()
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut dd = vec![BigInt::from(1)];
+        let mut lambda = vec![vec![BigInt::ZERO; n]; n];
+        for i in 0..n {
+            for j in 0..=i {
+                let mut u = g[i][j].clone();
+                for k in 0..j {
+                    u = (&dd[k + 1] * u - &lambda[i][k] * &lambda[j][k]) / &dd[k];
+                }
+                if j < i {
+                    lambda[i][j] = u;
+                } else {
+                    dd.push(u);
+                }
+            }
+        }
+        let ratio = |a: &BigInt, b: &BigInt| {
+            let shift = (b.bits() + 64).saturating_sub(a.bits()) as i32;
+            ((a << shift as u32) / b).to_f64().unwrap() * f64::from(-shift).exp2()
+        };
+        let r = (0..n).map(|i| ratio(&dd[i + 1], &dd[i]).sqrt()).collect();
+        let mu = (0..n)
+            .map(|i| {
+                (0..n)
+                    .map(|j| {
+                        if j < i {
+                            ratio(&lambda[i][j], &dd[j + 1])
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        (r, mu)
+    }
+
+    /// The largest error of the diagonal (relative) and of the mu (absolute up to 1, relative
+    /// beyond, since a double holds a large mu only to 53 bits) of `r` against the exact ones.
+    fn gso_errors(r: &Mat<f64>, exact: &(Vec<f64>, Vec<Vec<f64>>)) -> (f64, f64) {
+        let n = exact.0.len();
+        let (mut er, mut emu) = (0.0f64, 0.0f64);
+        for i in 0..n {
+            er = er.max((r[(i, i)] - exact.0[i]).abs() / exact.0[i]);
+            for j in 0..i {
+                let m = exact.1[i][j];
+                emu = emu.max((r[(j, i)] / r[(j, j)] - m).abs() / m.abs().max(1.0));
+            }
+        }
+        (er, emu)
+    }
+
+    /// A basis like a lifted NTRU-like one: a short vector, then vectors
+    /// $`c_i \mathbf{w} + \mathbf{s}_i`$ with one long $`\mathbf{w}`$ of about 2^`bits`, small
+    /// $`c_i`$ and short $`\mathbf{s}_i`$, which are long but have small Gram–Schmidt norms and
+    /// small $`\mu_{ij}`$ after the first two.
+    fn long_short_basis(n: usize, bits: u32, seed: u64) -> Vec<i128> {
+        let mut rng = crate::rng::Rng::new(seed);
+        let w: Vec<i128> = (0..n)
+            .map(|_| i128::from(rng.range_i64(1 << 40, 1 << 41)) << (bits - 41))
+            .collect();
+        let mut b = vec![0i128; n * n];
+        for i in 0..n {
+            let c = if i == 0 {
+                0
+            } else {
+                i128::from(rng.range_i64(1, 9))
+            };
+            for t in 0..n {
+                let s = i128::from(rng.range_i64(-3, 3)) + if t == i { 8 } else { 0 };
+                b[i * n + t] = c * w[t] + s;
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn fixed_point_r_factor_agrees_with_double_double() {
+        let (n, d) = (24, 30);
+        let mut rng = crate::rng::Rng::new(17);
+        let basis: Vec<i128> = (0..n * d)
+            .map(|_| i128::from(rng.range_i64(-1000, 1000)))
+            .collect();
+        let (mut r1, mut r2) = (Mat::zeros(n, n), Mat::zeros(n, n));
+        r_factor_dd(&basis, n, d, 0, &mut r1).unwrap();
+        r_factor_big(&basis, n, d, 0, &mut r2, 200).unwrap();
+        for j in 0..n {
+            for i in 0..=j {
+                assert!((r1[(i, j)] - r2[(i, j)]).abs() <= 1e-14 * r1[(i, i)].abs().max(1.0));
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_point_r_factor_where_double_double_is_not_enough() {
+        let n = 10;
+        let basis = long_short_basis(n, 118, 5);
+        let exact = exact_gso(&basis, n, n);
+        let mut r = Mat::zeros(n, n);
+        r_factor_dd(&basis, n, n, 0, &mut r).unwrap();
+        let (_, emu_dd) = gso_errors(&r, &exact);
+        assert!(
+            emu_dd > 1e-3,
+            "double-double was accurate ({emu_dd:e}): the test is too easy"
+        );
+        let (p, _) = r_factor_precise(&basis, n, n, 0, &mut r, 106).unwrap();
+        assert!(p > 200, "used {p} bits");
+        let (er, emu) = gso_errors(&r, &exact);
+        assert!(
+            er < 1e-12 && emu < 1e-9,
+            "relative error {er:e} of the diagonal, {emu:e} of mu"
+        );
+    }
+
+    #[test]
+    fn fixed_point_r_factor_keeps_the_head_exact() {
+        // A q-ary basis with its q-vectors first, as the 128-bit reductions see it.
+        let (n, k, q) = (12, 5, 1_000_003i128);
+        let mut rng = crate::rng::Rng::new(2);
+        let mut basis = vec![0i128; n * n];
+        for i in 0..k {
+            basis[i * n + i] = q;
+        }
+        for i in k..n {
+            basis[i * n + i] = 1;
+            for j in 0..k {
+                basis[i * n + j] = i128::from(rng.range_i64(0, 1_000_002));
+            }
+        }
+        let (mut r1, mut r2) = (Mat::zeros(n, n), Mat::zeros(n, n));
+        r_factor_dd(&basis, n, n, k, &mut r1).unwrap();
+        r_factor_big(&basis, n, n, k, &mut r2, 160).unwrap();
+        for j in 0..n {
+            for i in 0..=j {
+                assert!((r1[(i, j)] - r2[(i, j)]).abs() <= 1e-13 * r1[(i, i)].abs().max(1.0));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing"]
+    fn bench_fixed_point_r_factor() {
+        for n in [128, 256] {
+            let mut rng = crate::rng::Rng::new(3);
+            let basis: Vec<i128> = (0..n * n)
+                .map(|_| {
+                    (i128::from(rng.next_u64() as i64) << 56) | i128::from(rng.next_u64() >> 8)
+                })
+                .collect();
+            let mut r = Mat::zeros(n, n);
+            let t = std::time::Instant::now();
+            r_factor_dd(&basis, n, n, 0, &mut r).unwrap();
+            let dd = t.elapsed();
+            let t = std::time::Instant::now();
+            r_factor_big(&basis, n, n, 0, &mut r, 260).unwrap();
+            eprintln!(
+                "n = {n}: dd {dd:?}, fixed point at 260 bits {:?}",
+                t.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_point_on_limbs_equals_big_integers() {
+        // The same integers, operation for operation, on random rows of mixed signs and sizes.
+        let mut rng = crate::rng::Rng::new(8);
+        for (m, len0, bits, frac) in [(6, 9, 40u32, 70u32), (12, 12, 120, 150), (20, 31, 200, 300)]
+        {
+            let a: Vec<BigInt> = (0..m * len0)
+                .map(|_| {
+                    let mut x = BigInt::from(rng.next_u64() >> 1);
+                    while x.bits() < u64::from(bits) {
+                        x = (x << 64u32) + rng.next_u64();
+                    }
+                    x >>= (x.bits() - u64::from(bits.saturating_sub(rng.below(20) as u32))) as u32;
+                    let x = x << frac;
+                    if rng.below(2) == 0 { -x } else { x }
+                })
+                .collect();
+            let mut big = a.clone();
+            let r1 = householder_rows_big(&mut big, m, len0, frac);
+            let l = ((bits + frac + 16 + 6) as usize).div_ceil(64);
+            let mut limbs = fixed::to_limbs(&a, l);
+            let r2 = fixed::householder_rows(&mut limbs, m, len0, l, frac);
+            assert_eq!(r1, r2, "m = {m}, len0 = {len0}");
+        }
     }
 }

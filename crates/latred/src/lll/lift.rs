@@ -9,10 +9,11 @@ use rayon::prelude::*;
 #[cfg(doc)]
 use super::reduce;
 use super::{
-    InputOrder, Iteration, Lift, Params, Reduction, Timings, check_params, in_pool, reduce_ordered,
-    reduce_wide,
+    InputOrder, Iteration, Lift, Params, Raw, Reduction, Timings, check_params, in_pool,
+    reduce_ordered, reduce_wide,
 };
-use crate::intmul::{self, mul_big};
+use crate::i256::I256;
+use crate::intmul::{self, Int, mul_big};
 use crate::{BigMatrix, Error, IntMatrix, Result};
 
 /// LLL-reduces the basis whose rows are `b`, whose entries can have any size.
@@ -93,6 +94,9 @@ fn default_bits(n: usize) -> u64 {
 /// The narrowest width of the scaled columns.
 const MIN_BITS: u64 = 12;
 
+/// The width of the scaled columns in the second pass of the lifting (see [`lift_from`]).
+const WIDE_LIFT_BITS: u64 = 60;
+
 /// The most lifting steps of one reduction.
 const MAX_LIFTS: usize = 1000;
 
@@ -135,7 +139,15 @@ pub(super) fn reduce_int(
             res => return res,
         },
     };
-    let lifted = lift_from(&BigMatrix::from(b), params, on_iteration).and_then(|r| {
+    // q-ary bases have moduli below 2^63 here: lifting them destroys their structure (see
+    // `lift`), and only its first pass runs, as in 0.3.0.
+    let big = BigMatrix::from(b);
+    let lifted = if crate::verify::detect_qary(b).is_some() {
+        lift_with(&big, params, on_iteration, false)
+    } else {
+        lift_from(&big, params, on_iteration)
+    };
+    let lifted = lifted.and_then(|r| {
         let narrow =
             |m: BigMatrix, what: &str| m.to_int_matrix().ok_or_else(|| intmul::overflow(what));
         Ok(Reduction {
@@ -177,7 +189,9 @@ fn lift(
                 if params.lift == Lift::Never {
                     return Err(e);
                 }
-                return lift_from(b, params, on_iteration).map_err(|_| e);
+                // Only the first pass of the lifting, as in 0.3.0: lifting a q-ary basis
+                // destroys its structure, and the second pass is for moduli beyond these.
+                return lift_with(b, params, on_iteration, false).map_err(|_| e);
             }
             res => return res,
         }
@@ -190,15 +204,33 @@ fn lift(
     lift_from(b, params, on_iteration)
 }
 
-/// The lifting itself, see [`reduce_big`].
+/// The lifting itself, see [`reduce_big`]: as in 0.3.0 first, and where that fails, again with
+/// a 256-bit reduction after a failed 128-bit one at the end (see [`finish_wide`]), so that the
+/// bases that the first pass reduces keep their results.
 fn lift_from(
     b: &BigMatrix,
     params: &Params,
     on_iteration: &mut dyn FnMut(&Iteration<'_>),
 ) -> Result<Reduction<BigMatrix>> {
+    lift_with(b, params, on_iteration, false)
+        .or_else(|e| lift_with(b, params, on_iteration, true).map_err(|_| e))
+}
+
+/// One pass of the lifting, with the 256-bit reduction where `wider`.
+fn lift_with(
+    b: &BigMatrix,
+    params: &Params,
+    on_iteration: &mut dyn FnMut(&Iteration<'_>),
+    wider: bool,
+) -> Result<Reduction<BigMatrix>> {
     let start = Instant::now();
     let (n, d) = (b.nrows(), b.ncols());
     let mut bits = match params.lift_bits {
+        // The second pass scales to wider columns, whose reductions run in 128-bit integers:
+        // with 30 bits at dimension 256, the scaled reductions of an NTRU-like basis with a
+        // 128-bit modulus could not see its Gram-Schmidt norms below 2^(len - 30), and the
+        // reduction after the lifting ran for more than 800 s, while with 60 bits it took 92 s.
+        0 if wider => WIDE_LIFT_BITS,
         0 => default_bits(n),
         k => u64::from(k),
     };
@@ -218,7 +250,7 @@ fn lift_from(
     let (mut before, mut progressed) = (u64::MAX, false);
     loop {
         let t = Instant::now();
-        let shifts = column_shifts(&basis, d, bits);
+        let shifts = column_shifts(&basis, d, bits, wider);
         let excess: u64 = shifts.iter().sum();
         sums.timings.lift += t.elapsed();
         if excess == 0 {
@@ -262,6 +294,7 @@ fn lift_from(
                         lifts,
                         start,
                         on_iteration,
+                        wider,
                     );
                 }
                 res => return finish(res?, total, n, params, sums, lifts, start),
@@ -289,6 +322,7 @@ fn lift_from(
                 lifts,
                 start,
                 on_iteration,
+                wider,
             );
             match wide {
                 Err(e @ (Error::Precision(_) | Error::Overflow(_))) => {
@@ -344,6 +378,7 @@ fn lift_from(
                     lifts,
                     start,
                     on_iteration,
+                    wider,
                 );
                 match wide {
                     Err(e @ (Error::Precision(_) | Error::Overflow(_))) => {
@@ -478,30 +513,43 @@ fn finish_wide(
     lifts: usize,
     start: Instant,
     on_iteration: &mut dyn FnMut(&Iteration<'_>),
+    wider: bool,
 ) -> Result<Reduction<BigMatrix>> {
-    let entries = basis
+    // In 128-bit integers, and, where `wider`, in 256-bit ones where the entries do not fit or
+    // the reduction overflows or runs out of precision: those also take R-factors beyond
+    // double-double and exact size reductions where they need them, as for NTRU-like bases with
+    // 128-bit moduli.
+    let narrow128 = basis
         .iter()
         .map(ToPrimitive::to_i128)
-        .collect::<Option<Vec<i128>>>()
-        .ok_or_else(|| {
-            let bits = basis.iter().map(BigInt::bits).max().unwrap_or(0);
-            Error::Overflow(format!(
-                "lifting stopped shortening the basis at entries of {bits} bits, which do not fit \
-                 in 128 bits"
-            ))
-        })?;
-    let raw = reduce_wide(entries, n, d, params, on_iteration)?;
+        .collect::<Option<Vec<i128>>>();
+    let too_wide = |basis: &[BigInt], width: u32| {
+        let bits = basis.iter().map(BigInt::bits).max().unwrap_or(0);
+        Error::Overflow(format!(
+            "lifting stopped shortening the basis at entries of {bits} bits, which do not fit in \
+             {width} bits"
+        ))
+    };
+    let first = narrow128.map(|e| reduce_wide(e, n, d, params, on_iteration));
+    let raw = match first {
+        Some(Err(Error::Overflow(_) | Error::Precision(_))) | None if wider => {
+            let entries = basis
+                .iter()
+                .map(I256::from_big)
+                .collect::<Option<Vec<I256>>>()
+                .ok_or_else(|| too_wide(&basis, 256))?;
+            widen(reduce_wide(entries, n, d, params, on_iteration)?)
+        }
+        None => return Err(too_wide(&basis, 128)),
+        Some(res) => widen(res?),
+    };
     sums.iterations += raw.iterations;
     sums.wide = true;
     sums.timings.add(&raw.timings);
     let t = Instant::now();
-    let big = |v: Vec<i128>| v.into_iter().map(BigInt::from).collect::<Vec<_>>();
+    let big = |v: Vec<BigInt>| v;
     let transform = if params.transform {
-        let narrow: Option<Vec<i64>> = raw
-            .transform
-            .iter()
-            .map(|&x| i64::try_from(x).ok())
-            .collect();
+        let narrow: Option<Vec<i64>> = raw.transform.iter().map(ToPrimitive::to_i64).collect();
         let u = match narrow {
             Some(u) => mul_big(&u, &total, n, n, n)?,
             None => {
@@ -684,15 +732,34 @@ fn qary_transform_big(input: &BigMatrix, output: &BigMatrix, s: &BigQary) -> Res
 }
 
 /// For each column of the row-major `basis` with `d` columns, by how many bits its bit length
-/// exceeds `bits`, or 0.
-fn column_shifts(basis: &[BigInt], d: usize, bits: u64) -> Vec<u64> {
-    let mut len = vec![0u64; d];
+/// exceeds `bits`, or 0. With `robust`, the bit length is that of the second longest entry of the
+/// column, as long as the longest stays within 62 bits after the shift.
+fn column_shifts(basis: &[BigInt], d: usize, bits: u64, robust: bool) -> Vec<u64> {
+    let (mut len1, mut len2) = (vec![0u64; d], vec![0u64; d]);
     for row in basis.chunks(d) {
-        for (l, x) in len.iter_mut().zip(row) {
-            *l = (*l).max(x.bits());
+        for ((l1, l2), x) in len1.iter_mut().zip(len2.iter_mut()).zip(row) {
+            let b = x.bits();
+            if b > *l1 {
+                *l2 = *l1;
+                *l1 = b;
+            } else if b > *l2 {
+                *l2 = b;
+            }
         }
     }
-    len.into_iter().map(|l| l.saturating_sub(bits)).collect()
+    len1.into_iter()
+        .zip(len2)
+        .map(|(l1, l2)| {
+            if robust {
+                // From the second longest entry, with the longest kept within 62 bits: a
+                // reduced basis can have one vector far longer than the others, as NTRU-like
+                // ones with large moduli do, and the shifts would then stop shrinking at it.
+                l2.saturating_sub(bits).max(l1.saturating_sub(62))
+            } else {
+                l1.saturating_sub(bits)
+            }
+        })
+        .collect()
 }
 
 /// The basis with column `j` divided by $`2^{s_j}`$ for the `shifts` $`s_j`$, rounded to the
@@ -728,6 +795,18 @@ fn augmented(c: &IntMatrix) -> IntMatrix {
     a
 }
 
+/// The result of a reduction in the integers `I`, with entries of any size.
+fn widen<I: Int>(raw: Raw<I>) -> Raw<BigInt> {
+    let big = |v: Vec<I>| v.into_iter().map(Int::to_big).collect();
+    Raw {
+        basis: big(raw.basis),
+        transform: big(raw.transform),
+        iterations: raw.iterations,
+        segment: raw.segment,
+        timings: raw.timings,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,7 +837,21 @@ mod tests {
             .iter()
             .map(|&x| BigInt::from(x))
             .collect();
-        assert_eq!(column_shifts(&b, 2, 30), vec![0, 11]);
+        assert_eq!(column_shifts(&b, 2, 30, false), vec![0, 11]);
+        // Robust: the second longest entry of each column, the longest kept within 62 bits.
+        let c: Vec<BigInt> = [1i64 << 50, 1, 1 << 20, 1, 1 << 10, 1]
+            .iter()
+            .map(|&x| BigInt::from(x))
+            .collect();
+        assert_eq!(column_shifts(&c, 2, 8, false), vec![43, 0]);
+        assert_eq!(column_shifts(&c, 2, 8, true), vec![13, 0]);
+        let long = [
+            BigInt::from(1) << 100u32,
+            BigInt::from(1),
+            BigInt::from(1 << 20),
+            BigInt::from(1),
+        ];
+        assert_eq!(column_shifts(&long, 2, 8, true), vec![39, 0]);
         let c = scaled(&b, 2, 2, &[0, 11]);
         assert_eq!(c.as_slice(), &[1, 1 << 29, -(1 << 20), 0]);
         let a = augmented(&c);

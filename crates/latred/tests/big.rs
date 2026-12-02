@@ -227,3 +227,22 @@ fn qary_generator_for_any_modulus() {
     assert!(generate::qary_big(4, 2, &BigInt::from(1), 0).is_err());
     assert!(generate::qary_big(4, 5, &q, 0).is_err());
 }
+
+/// NTRU-like bases with 128-bit moduli, written by fplll's `latticegen -randseed 1 n 8 128 b`
+/// and `n 16 128 b`. Their moduli exceed 2^127, and their reductions need 256-bit integers and
+/// R-factors beyond double-double, which 0.3.0 did not have: it failed at the first rank check.
+#[test]
+fn ntru_like_bases_with_128_bit_moduli() {
+    for text in [
+        include_str!("data/ntru128-n16.lat"),
+        include_str!("data/ntru128-n32.lat"),
+    ] {
+        let b = latred::io::parse_basis(text).unwrap().into_big();
+        assert!(b.max_bits() > 127);
+        let red = reduce_big(&b, &Params::default()).unwrap();
+        check(&b, &red.basis, &red.transform);
+        // The secret key of the scheme is a short vector of the lattice, which comes first.
+        let first: BigInt = red.basis.row(0).iter().map(|x| x * x).sum();
+        assert!(first.bits() < 16, "|b_1|^2 = {first}");
+    }
+}

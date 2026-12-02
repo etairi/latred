@@ -35,6 +35,10 @@ pub(crate) const WIDE: f64 = 4_611_686_018_427_387_904.0;
 /// can still fit in 128 bits.
 pub(crate) const WIDER: f64 = 1_267_650_600_228_229_401_496_703_205_376.0;
 
+/// $`2^{120}`$: the bound of a global step with a 128-bit transformation in a reduction with
+/// 256-bit integers, whose products with the entries are checked.
+pub(crate) const WIDEST: f64 = 1_329_227_995_784_915_872_903_807_060_280_344_576.0;
+
 /// The name of a bound in messages.
 fn bound_name(bound: f64) -> String {
     if bound == EXACT {
