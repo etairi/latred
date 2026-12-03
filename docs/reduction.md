@@ -186,7 +186,9 @@ the others, and those whose reduction fails or whose output does not fit:
   where 128-bit ones overflow or run out of precision (see
   [256-bit reductions](#256-bit-reductions)). Bases that the first pass reduces never get there,
   and neither do q-ary bases with moduli of up to 120 bits, whose lifting fails (see
-  [Limitations](#limitations)) and which have the reductions above.
+  [Limitations](#limitations)) and which have the reductions above. q-ary bases with larger
+  moduli do get there, and the second pass reduced those with 127-bit moduli up to dimension 512,
+  on which latred 0.3.0 failed.
 
 The products with large entries split them into balanced 62-bit digits and run as the exact
 products above, one per digit. `--lift` lifts from the start, and `--lift-bits` sets the width,
@@ -471,7 +473,9 @@ attempt. A segment size given explicitly is used as it is.
 - **Speed of 256-bit reductions.** Their fixed-point decompositions cost far more than
   double-double ones: 20 to 25 times at 260 bits on bases of dimension 128 and 256, and the
   precision needed reached 540 to 790 bits in a reduction of dimension 256 with the first pass's
-  columns.
+  columns. NTRU-like bases of dimension 512 with 128-bit moduli were not reduced: with 4 threads,
+  two runs stopped at a limit of 6 hours, and one failed after 1.8 hours when its 256-bit
+  reduction failed too.
 - **Large coefficients.** A global step with a 128-bit transformation takes coefficients up to
   $`2^{100}`$ ($`2^{120}`$ in 256-bit reductions), but the entries of that transformation compose them, as
   $`\mathbf{W}_{12} = \mathbf{W}_{11} \mathbf{U}_{12}'`$ in Seysen's reduction [DPS25, Alg. 1], and
@@ -495,7 +499,10 @@ attempt. A segment size given explicitly is used as it is.
   128-bit entries needed the fallbacks described above, and larger ones have not been tried.
   q-ary bases with moduli of up to 120 bits are not lifted (see [Issues found](#issues-found)).
   Larger moduli are, which failed from dimension 512 on when tried on q-ary bases with 42- to
-  62-bit moduli.
+  62-bit moduli. With the second pass, the bases of `latred gen qary` with 127-bit moduli were
+  reduced up to dimension 512, the largest tried, in 248 s with 4 threads at that dimension, and
+  those with 200- and 250-bit moduli at dimensions 128 and 64. Larger dimensions and moduli
+  have not been tried.
 - **The transformation**, when requested and the basis is not q-ary, costs as much as updating the
   basis when the basis is square.
 

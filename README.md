@@ -21,7 +21,8 @@ bases with moduli of up to 64 bits at every dimension up to 512, where BLASter's
 between 54 bits (dimension 16) and 32 bits (dimension 512), up to 60 bits at dimension 1024 and
 54 bits, the largest tried, at dimension 2048, NTRU-like bases with 62-bit moduli up to dimension
 512, and bases with entries of any size, such as knapsack bases with 512-bit entries. Since 0.3.1
-it reduces NTRU-like bases with 128-bit moduli too, up to dimension 256.
+it reduces NTRU-like bases with 128-bit moduli too, up to dimension 256, and q-ary bases with
+moduli beyond 120 bits, such as 127-bit moduli up to dimension 512.
 The tables are in
 [docs/performance.md](https://github.com/etairi/latred/blob/main/docs/performance.md).
 

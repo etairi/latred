@@ -246,3 +246,20 @@ fn ntru_like_bases_with_128_bit_moduli() {
         assert!(first.bits() < 16, "|b_1|^2 = {first}");
     }
 }
+
+/// q-ary bases with moduli beyond 120 bits: no 128-bit q-ary reduction, so the lifting, whose
+/// second pass ends in 256-bit integers. 0.3.0 failed on them.
+#[test]
+fn qary_bases_with_moduli_beyond_120_bits() {
+    for (n, bits) in [(32, 127u32), (24, 200)] {
+        let q = (BigInt::from(1) << bits) - 1;
+        let b = generate::qary_big(n, n / 2, &q, 1).unwrap();
+        let red = reduce_big(&b, &Params::default()).unwrap();
+        check(&b, &red.basis, &red.transform);
+        assert!(
+            red.basis.max_bits() < u64::from(bits) / 2 + 8,
+            "{} bits",
+            red.basis.max_bits()
+        );
+    }
+}
