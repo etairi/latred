@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 (2026-12-03)
+
+latred now reduces NTRU-like bases with 128-bit moduli and q-ary bases with moduli beyond 120
+bits, with reductions in 256-bit integers where the lifting fails.
 
 - **NTRU-like bases with 128-bit moduli.** Where the lifting of `reduce_big` fails, a second pass
   runs with columns of 60 bits, each measured by its second longest entry, and its reduction of
