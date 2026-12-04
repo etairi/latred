@@ -1161,8 +1161,14 @@ mod tests {
     fn fixed_point_on_limbs_equals_big_integers() {
         // The same integers, operation for operation, on random rows of mixed signs and sizes.
         let mut rng = crate::rng::Rng::new(8);
-        for (m, len0, bits, frac) in [(6, 9, 40u32, 70u32), (12, 12, 120, 150), (20, 31, 200, 300)]
-        {
+        // 2 and 18 limbs take the generic loops, the others the ones of fixed width.
+        for (m, len0, bits, frac) in [
+            (4, 5, 20u32, 40u32),
+            (6, 9, 40, 70),
+            (12, 12, 120, 150),
+            (20, 31, 200, 300),
+            (5, 7, 600, 500),
+        ] {
             let a: Vec<BigInt> = (0..m * len0)
                 .map(|_| {
                     let mut x = BigInt::from(rng.next_u64() >> 1);
