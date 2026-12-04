@@ -402,6 +402,18 @@ fn reduce_ordered(
     params: &Params,
     on_iteration: &mut dyn FnMut(&Iteration<'_>),
 ) -> Result<Reduction> {
+    reduce_ordered_with(b, params, on_iteration, false)
+}
+
+/// [`reduce_ordered`], or with `fixed_only` only its last resort: one careful 128-bit attempt
+/// with the fallbacks beyond double-double (see `Driver::with_fixed`), for bases on which every
+/// other attempt, lifting included, failed.
+fn reduce_ordered_with(
+    b: &IntMatrix,
+    params: &Params,
+    on_iteration: &mut dyn FnMut(&Iteration<'_>),
+    fixed_only: bool,
+) -> Result<Reduction> {
     let qary = detect_qary(b);
     let reverse = params.order == InputOrder::Auto && qary.as_ref().is_some_and(reverses);
     let reversed;
@@ -422,9 +434,22 @@ fn reduce_ordered(
         l => l,
     };
     let start = Instant::now();
-    let (mut wide, mut careful, mut attempts) = (false, false, 0);
+    let (mut wide, mut careful, mut attempts) = (fixed_only, fixed_only, 0);
     let mut red = loop {
         attempts += 1;
+        if fixed_only {
+            // Where its entries outgrow 128 bits, as those of q-ary bases of dimension 1024 with
+            // 61- and 62-bit moduli did, again in 256-bit integers.
+            let res = Driver::<i128>::new(input, &inner, true)
+                .with_fixed()
+                .run(on_iteration);
+            break match res {
+                Err(Error::Overflow(_)) => {
+                    Driver::<crate::i256::I256>::new(input, &inner, true).run(on_iteration)?
+                }
+                res => res?,
+            };
+        }
         let res = if wide {
             Driver::<i128>::new(input, &inner, careful).run(on_iteration)
         } else {
@@ -476,6 +501,19 @@ fn reduce_wide<I: Int>(
     params: &Params,
     on_iteration: &mut dyn FnMut(&Iteration<'_>),
 ) -> Result<Raw<I>> {
+    reduce_wide_with(entries, n, d, params, on_iteration, false)
+}
+
+/// [`reduce_wide`], or with `fixed_only` only one careful attempt with the fallbacks beyond
+/// double-double, as [`reduce_ordered_with`].
+fn reduce_wide_with<I: Int>(
+    entries: Vec<I>,
+    n: usize,
+    d: usize,
+    params: &Params,
+    on_iteration: &mut dyn FnMut(&Iteration<'_>),
+    fixed_only: bool,
+) -> Result<Raw<I>> {
     let mut inner = params.clone();
     inner.segment = match params.segment {
         0 => auto_segment(n),
@@ -485,7 +523,16 @@ fn reduce_wide<I: Int>(
     let (mut careful, mut attempts) = (false, 0);
     let mut raw = loop {
         attempts += 1;
-        let driver = Driver::<I>::from_entries(entries.clone(), n, d, &inner, careful);
+        let driver =
+            Driver::<I>::from_entries(entries.clone(), n, d, &inner, careful || fixed_only);
+        if fixed_only {
+            break match driver.with_fixed().run_raw(on_iteration) {
+                Err(Error::Overflow(_)) if I::BITS <= 128 => {
+                    wider_raw(&entries, n, d, &inner, on_iteration)?
+                }
+                res => res?,
+            };
+        }
         match driver.run_raw(on_iteration) {
             // As in `reduce_ordered`: out of precision, or the 64-bit transformation of a global
             // step overflowed, so again with double-double R-factors wherever the double ones may
@@ -501,6 +548,35 @@ fn reduce_wide<I: Int>(
         raw.timings.total = start.elapsed();
     }
     Ok(raw)
+}
+
+/// The reduction of the row-major n × d `entries` in 256-bit integers with the fixed-point
+/// fallbacks, its output back in the integers `I`.
+fn wider_raw<I: Int>(
+    entries: &[I],
+    n: usize,
+    d: usize,
+    params: &Params,
+    on_iteration: &mut dyn FnMut(&Iteration<'_>),
+) -> Result<Raw<I>> {
+    use crate::i256::I256;
+    let wide = entries
+        .iter()
+        .map(|&x| I256::from_big(&x.to_big()).expect("128-bit entries fit in 256 bits"))
+        .collect();
+    let raw = Driver::<I256>::from_entries(wide, n, d, params, true).run_raw(on_iteration)?;
+    let narrow = |v: Vec<I256>, what: &str| -> Result<Vec<I>> {
+        v.into_iter()
+            .map(|x| I::from_big(&x.to_big()).ok_or_else(|| intmul::overflow(what)))
+            .collect()
+    };
+    Ok(Raw {
+        basis: narrow(raw.basis, "an entry of the reduced basis")?,
+        transform: narrow(raw.transform, "an entry of the transformation")?,
+        iterations: raw.iterations,
+        segment: raw.segment,
+        timings: raw.timings,
+    })
 }
 
 fn check_params(p: &Params) -> Result<()> {
@@ -567,6 +643,13 @@ struct Driver<'p, I: Int> {
     precision: u32,
     /// The precision that the next fixed-point R-factor of a 256-bit reduction starts from.
     ladder_start: u32,
+    /// Whether the reduction has the fallbacks beyond double-double (see `with_fixed`): always
+    /// in 256-bit integers, and in the last attempt of a 128-bit reduction.
+    fixed: bool,
+    /// Whether the last global step ended with an exact size reduction and a fresh decomposition
+    /// of the basis it left, so that the next local step needs none. Seysen's step leaves no such
+    /// R-factor: it updates the one it ran on in double precision.
+    fresh_after_global: bool,
 }
 
 /// Runs `f` and adds its time to `slot`.
@@ -597,6 +680,15 @@ pub(super) struct Raw<I> {
 }
 
 impl<'p, I: Int> Driver<'p, I> {
+    /// With the fallbacks beyond double-double that 256-bit reductions always have: the
+    /// precision ladder of fixed-point R-factors after a failed rank check, exact size
+    /// reductions where Seysen's step fails, segments that stop at coefficients beyond
+    /// $`2^{53}`$, and the fixed-point pass of the final check.
+    fn with_fixed(mut self) -> Self {
+        self.fixed = true;
+        self
+    }
+
     fn new(b: &IntMatrix, p: &'p Params, careful: bool) -> Self {
         let entries = b.as_slice().iter().map(|&x| I::from_i64(x)).collect();
         Self::from_entries(entries, b.nrows(), b.ncols(), p, careful)
@@ -646,6 +738,8 @@ impl<'p, I: Int> Driver<'p, I> {
             careful,
             precision: 53,
             ladder_start: 106,
+            fixed: I::BITS > 128,
+            fresh_after_global: false,
         }
         .with_head()
     }
@@ -708,13 +802,13 @@ impl<'p, I: Int> Driver<'p, I> {
         let n = self.n;
         if n >= 2 {
             self.qr_step()?;
-            // At the precision of the R-factor in 256-bit reductions, in double precision
-            // otherwise, as before them.
-            let precision = if I::BITS > 128 { self.precision } else { 53 };
+            // At the precision of the R-factor with the fallbacks beyond double-double, in
+            // double precision otherwise, as before them.
+            let precision = if self.fixed { self.precision } else { 53 };
             match self.check_rank(precision) {
-                // In 256-bit integers, a basis that double precision cannot tell apart gets
+                // With those fallbacks, a basis that double precision cannot tell apart gets
                 // R-factors from the precision ladder (see `qr_step`).
-                Err(Error::Precision(_)) if I::BITS > 128 => {
+                Err(Error::Precision(_)) if self.fixed => {
                     self.precise = true;
                     self.r_factor_dd()?;
                     self.check_rank(self.precision)?;
@@ -784,6 +878,7 @@ impl<'p, I: Int> Driver<'p, I> {
             careful,
             precision,
             ladder_start,
+            fixed,
             ..
         } = self;
         timed(&mut timings.qr, || {
@@ -797,7 +892,7 @@ impl<'p, I: Int> Driver<'p, I> {
                 && (*precise
                     || (*careful && qr::error_bound(basis, *n, *d, *head, r) > CAREFUL_TOLERANCE))
             {
-                *precision = if I::BITS > 128 {
+                *precision = if *fixed {
                     let (used, next) =
                         qr::r_factor_precise(basis, *n, *d, *head, r, *ladder_start)?;
                     *ladder_start = next;
@@ -873,13 +968,14 @@ impl<'p, I: Int> Driver<'p, I> {
             if !fresh_r {
                 self.qr_step()?;
             }
+            self.fresh_after_global = false;
             offset = if offset == 0 { ell / 2 } else { 0 };
             let changed = self.local_step(offset, ell)?;
             if changed {
                 self.update_r_after_local(offset, ell)?;
             }
             self.global_step()?;
-            fresh_r = false;
+            fresh_r = self.fixed && self.fresh_after_global;
             let profile = profile_from_diagonal((0..n).map(|i| self.r[(i, i)]));
             on_iteration(&Iteration {
                 index,
@@ -936,9 +1032,10 @@ impl<'p, I: Int> Driver<'p, I> {
             segments,
             timings,
             p,
+            fixed,
             ..
         } = self;
-        let segments = &mut segments[..count];
+        let (segments, fixed) = (&mut segments[..count], *fixed);
         let r = &*r;
         #[cfg(test)]
         local::LOCAL_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -951,7 +1048,7 @@ impl<'p, I: Int> Driver<'p, I> {
                     let w = ell.min(n - a);
                     seg.reset(w);
                     seg.cap = Self::transformation_cap();
-                    seg.soft = I::BITS > 128;
+                    seg.soft = fixed;
                     for c in 0..w {
                         seg.r[c * w..(c + 1) * w].copy_from_slice(&r.col_as_slice(a + c)[a..a + w]);
                     }
@@ -1021,10 +1118,11 @@ impl<'p, I: Int> Driver<'p, I> {
     /// is Seysen's with a 128-bit one ([`global_step_wide`](Self::global_step_wide)).
     fn global_step(&mut self) -> Result<()> {
         match self.global_step_with(self.p.global_step) {
-            // In 256-bit integers, a step beyond the range of the R-factor in doubles is a size
-            // reduction on the fixed-point one.
-            Err(Error::Precision(_) | Error::Overflow(_)) if I::BITS > 128 => {
+            // With the fallbacks beyond double-double, a step beyond the range of the R-factor in
+            // doubles is a size reduction on the fixed-point one.
+            Err(Error::Precision(_) | Error::Overflow(_)) if self.fixed => {
                 self.precise_size_reduction()?;
+                self.fresh_after_global = true;
                 self.qr_step()
             }
             res => res,
@@ -1041,10 +1139,16 @@ impl<'p, I: Int> Driver<'p, I> {
         };
         self.r_factor_dd()?;
         self.precise = true;
+        // With the fixed-point fallbacks, a copy of that R-factor instead of a second
+        // decomposition of the same basis, since Seysen's reduction overwrites it.
+        let saved = self.fixed.then(|| self.r.clone());
         match self.global_transformation(kind) {
             Ok(()) => self.apply_global(false),
             Err(again @ (Error::Precision(_) | Error::Overflow(_))) => {
-                self.r_factor_dd()?;
+                match saved {
+                    Some(r) => self.r = r,
+                    None => self.r_factor_dd()?,
+                }
                 // Where the 128-bit transformation fails too, the error is the one that the step
                 // returned before it existed, which the attempts of the callers expect: an
                 // overflow of the 64-bit transformation at once, and otherwise the error on the
@@ -1106,7 +1210,7 @@ impl<'p, I: Int> Driver<'p, I> {
     fn r_factor_dd(&mut self) -> Result<()> {
         let (n, d, h) = (self.n, self.d, self.head);
         let t = Instant::now();
-        let res = if I::BITS > 128 {
+        let res = if self.fixed {
             qr::r_factor_precise(&self.basis, n, d, h, &mut self.r, self.ladder_start).map(
                 |(used, next)| {
                     self.precision = used;
@@ -1392,7 +1496,7 @@ impl<'p, I: Int> Driver<'p, I> {
                     qr::r_factor_dd(&self.basis, n, d, h, &mut self.r)?;
                     let e = qr::error_bound(&self.basis, n, d, h, &self.r) * DD_RATIO;
                     if e > FINAL_TOLERANCE {
-                        if I::BITS > 128 {
+                        if self.fixed {
                             continue;
                         }
                         return Err(Error::Precision(format!(

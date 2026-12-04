@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use super::reduce;
 use super::{
     InputOrder, Iteration, Lift, Params, Raw, Reduction, Timings, check_params, in_pool,
-    reduce_ordered, reduce_wide,
+    reduce_ordered, reduce_ordered_with, reduce_wide, reduce_wide_with,
 };
 use crate::i256::I256;
 use crate::intmul::{self, Int, mul_big};
@@ -163,7 +163,9 @@ pub(super) fn reduce_int(
         })
     });
     match (lifted, direct) {
-        (Err(_), Some(e)) => Err(e),
+        // Last, a careful 128-bit attempt with the fallbacks beyond double-double, and the first
+        // error if that fails too.
+        (Err(_), Some(e)) => reduce_ordered_with(b, params, on_iteration, true).map_err(|_| e),
         (res, _) => res,
     }
 }
@@ -184,14 +186,19 @@ fn lift(
     // lifting: after a lifting step the basis is no longer q-ary, and from dimension 512 on its
     // Gram-Schmidt norms then spread too far for double precision.
     if let Some(s) = detect_qary_big(b).filter(|s| s.q.bits() <= QARY_WIDE_BITS) {
-        match reduce_qary_wide(b, &s, params, on_iteration) {
+        match reduce_qary_wide(b, &s, params, on_iteration, false) {
             Err(e @ (Error::Precision(_) | Error::Overflow(_))) => {
-                if params.lift == Lift::Never {
-                    return Err(e);
-                }
                 // Only the first pass of the lifting, as in 0.3.0: lifting a q-ary basis
-                // destroys its structure, and the second pass is for moduli beyond these.
-                return lift_with(b, params, on_iteration, false).map_err(|_| e);
+                // destroys its structure, and the second pass is for moduli beyond these. Last,
+                // a careful 128-bit attempt with the fallbacks beyond double-double.
+                let lifted = if params.lift == Lift::Never {
+                    Err(e.clone())
+                } else {
+                    lift_with(b, params, on_iteration, false)
+                };
+                return lifted
+                    .or_else(|_| reduce_qary_wide(b, &s, params, on_iteration, true))
+                    .map_err(|_| e);
             }
             res => return res,
         }
@@ -648,6 +655,7 @@ fn reduce_qary_wide(
     s: &BigQary,
     params: &Params,
     on_iteration: &mut dyn FnMut(&Iteration<'_>),
+    fixed_only: bool,
 ) -> Result<Reduction<BigMatrix>> {
     let start = Instant::now();
     let n = b.nrows();
@@ -668,7 +676,7 @@ fn reduce_qary_wide(
     }
     let mut inner = params.clone();
     inner.transform = false;
-    let raw = reduce_wide(entries, n, n, &inner, on_iteration)?;
+    let raw = reduce_wide_with(entries, n, n, &inner, on_iteration, fixed_only)?;
     let basis = BigMatrix::from_vec(n, n, raw.basis.into_iter().map(BigInt::from).collect())?;
     let mut timings = raw.timings;
     let transform = if params.transform {
