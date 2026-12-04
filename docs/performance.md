@@ -160,8 +160,10 @@ describes. latred 0.2.1 was tried from 26 to 50 bits.
 
 The set S3X extends S3 to dimensions 1024 and 2048, with one basis (seed 0) at every bit length,
 up to 64 bits at dimension 1024 and up to 54 bits at dimension 2048. latred 0.3.0 reduced every
-basis of dimension 1024 up to 60 bits, and FLINT certified all 51 outputs.
-[reduction.md](reduction.md#limitations) describes the failures from 61 bits on. At dimension 2048
+basis of dimension 1024 up to 60 bits, and FLINT certified all 51 outputs. latred 0.3.2 reduces
+those with 63- and 64-bit moduli too, in 1145 s and 1080 s with 8 threads, by its last attempt
+with the fixed-point fallbacks, and FLINT certified both outputs.
+[reduction.md](reduction.md#limitations) describes the failures at 61 and 62 bits. At dimension 2048
 it reduced every basis tried, up to 54 bits: FLINT certified the outputs from 40 bits on, and
 `latred verify` checked the others. latred 0.2.1, tried from 28 to 34 bits, reduced them up to 31
 bits at dimension 1024 and 32 bits at dimension 2048. With 8 threads, latred 0.3.0 took 4.7 s at
@@ -186,9 +188,13 @@ medians of three runs):
 | 256 | 40 | 1.14 s | fails | 45.2 s (40×) | 1902 s (1669×) |
 | 256 | 50 | 1.89 s | fails | 53.8 s (29×) | 2506 s (1329×) |
 | 256 | 60 | 2.54 s | fails | 53.3 s (21×) | 2222 s (874×) |
+| 512 | 30 | 3.37 s | 9.96 s (3.0×) | 212 s (63×) | 17329 s (5143×) |
+| 512 | 40 | 9.87 s | fails | 340 s (34×) | 31685 s (3210×) |
+| 512 | 50 | 16.4 s | fails | 395 s (24×) | 50065 s (3061×) |
+| 512 | 60 | 26.9 s | fails | 545 s (20×) | 64508 s (2394×) |
 
-flatter's outputs on these bases generate the lattice of their input but are not δ-LLL-reduced:
-flatter stops at its own goal, described below.
+At dimension 512, fplll took 4.8 to 17.9 hours. flatter's outputs on these bases generate the
+lattice of their input but are not δ-LLL-reduced: flatter stops at its own goal, described below.
 
 ## Other lattices
 
@@ -212,24 +218,48 @@ FLINT certified all of latred's. BLASter reads only 64-bit entries.
 | uniform | 100 | 0.112 s | – | 0.206 s (1.8×) | 0.129 s (1.2×) |
 | NTRU-like | 32 | 0.216 s | 0.936 s (4.3×) | 4.97 s (23×) | 3.07 s (14×) |
 | NTRU-like | 62 | 0.837 s | fails | 7.05 s (8.4×) | 29.4 s (35×) |
-| NTRU-like | 128 | 9.13 s[^n128] | – | 9.15 s (1.0×) | 122 s (13×) |
+| NTRU-like | 128 | 5.27 s[^n128] | – | 9.15 s (1.7×) | 122 s (23×) |
 | scrambled | 64 | 0.139 s | – | 1.14 s (8.2×) | 0.543 s (3.9×) |
 | scrambled | 128 | 0.726 s | – | 8.47 s (12×) | 84.0 s (116×) |
 
-[^n128]: latred 0.3.1, which returns the same bases as 0.3.0 on every other row. latred 0.3.0
-    failed on these bases.
+[^n128]: latred 0.3.2, which returns the same bases as 0.3.0 on every other row. latred 0.3.1
+    took 9.13 s, and 0.3.0 failed on these bases.
+
+At dimensions 256 and 512, with 4 threads for latred, 8 for BLASter and flatter, and one for
+fplll, and a limit of 30 minutes per basis for BLASter and fplll, the means over the same seeds
+were:
+
+| n | family | b | latred | BLASter | flatter | fplll |
+|---|---|---|---|---|---|---|
+| 256 | knapsack | 32 | 0.094 s | 0.618 s (6.6×) | 2.12 s (22×) | 0.481 s (5.1×) |
+| 256 | knapsack | 62 | 0.213 s | fails | 2.00 s (9.4×) | 0.581 s (2.7×) |
+| 256 | knapsack | 128 | 0.208 s | – | 2.79 s (13×) | 0.860 s (4.1×) |
+| 256 | knapsack | 512 | 1.17 s | – | 8.92 s (7.6×) | 5.64 s (4.8×) |
+| 256 | uniform | 32 | 0.132 s | 0.716 s (5.4×) | 1.19 s (9.0×) | 0.673 s (5.1×) |
+| 256 | uniform | 62 | 0.488 s | fails | 0.882 s (1.8×) | 0.763 s (1.6×) |
+| 256 | uniform | 100 | 0.242 s | – | 1.21 s (5.0×) | 0.898 s (3.7×) |
+| 256 | NTRU-like | 32 | 1.13 s | 2.05 s (1.8×) | 37.9 s (34×) | 1230 s (1092×) |
+| 256 | NTRU-like | 62 | 6.33 s | fails | 46.9 s (7.4×) | > 30 min |
+| 256 | NTRU-like | 128 | 57.9 s[^n128b] | – | 66.0 s (1.1×) | > 30 min |
+| 256 | scrambled | 64 | 0.414 s | – | 7.24 s (18×) | 5.10 s (12×) |
+| 256 | scrambled | 128 | 2.67 s | – | 52.1 s (19×) | > 30 min |
+| 512 | NTRU-like | 32 | 3.08 s | fails[^b2of3] | 213 s (69×) | > 30 min |
+| 512 | NTRU-like | 62 | 74.5 s | fails | 464 s (6.2×) | > 30 min |
+| 512 | NTRU-like | 128 | fails | – | 592 s | > 30 min |
+
+[^n128b]: latred 0.3.2. latred 0.3.1 took 110 s.
+[^b2of3]: BLASter reduced two of the three bases, in 16 s and 21 s, and did not finish the third
+    within 30 minutes.
 
 The NTRU-like bases with 128-bit moduli take latred's 256-bit reductions with R-factors in fixed
 point (see [reduction.md](reduction.md#256-bit-reductions)), which latred 0.3.0 did not have: it
-failed on them. At dimension 256, latred reduced them in 110 s on average with 4 threads, and
-flatter in 66 s with 8 threads. FLINT certified latred's outputs. At dimension 512, latred did not
-reduce them: with 4 threads, two runs stopped at a limit of 6 hours and one failed after 1.8
-hours, where flatter took 590 s with 8 threads. latred reduced the NTRU-like bases of dimension
-512 with 62-bit moduli in 74.5 s on average with 4 threads, and FLINT
-certified the three outputs. flatter took 464 s with 8 threads, and its outputs generate the
-lattice but are not δ-LLL-reduced. fplll reduced the 62-bit knapsack and uniform bases of
-dimension 128 faster: latred's first attempt on them, in 64-bit integers without lifting, fails
-before the lifting succeeds.
+failed on them. FLINT certified latred's outputs at dimensions 128 and 256. At dimension 512,
+latred did not reduce them: with 4 threads, latred 0.3.2 failed after 1.0, 4.5 and 4.7 hours,
+and latred 0.3.1 stopped at a limit of 6 hours twice and failed after 1.8 hours once. FLINT
+certified latred's three outputs of dimension 512 with 62-bit moduli. The outputs of flatter and
+BLASter generate the lattice but are not δ-LLL-reduced. fplll reduced the 62-bit knapsack and
+uniform bases of dimension 128 faster: latred's first attempt on them, in 64-bit integers without
+lifting, fails before the lifting succeeds.
 
 ## Notes
 

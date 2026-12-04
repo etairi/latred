@@ -22,7 +22,8 @@ between 54 bits (dimension 16) and 32 bits (dimension 512), up to 60 bits at dim
 54 bits, the largest tried, at dimension 2048, NTRU-like bases with 62-bit moduli up to dimension
 512, and bases with entries of any size, such as knapsack bases with 512-bit entries. Since 0.3.1
 it reduces NTRU-like bases with 128-bit moduli too, up to dimension 256, and q-ary bases with
-moduli beyond 120 bits, such as 127-bit moduli up to dimension 512.
+moduli beyond 120 bits, such as 127-bit moduli up to dimension 512. Since 0.3.2 it reduces those
+of dimension 1024 with 63- and 64-bit moduli too.
 The tables are in
 [docs/performance.md](https://github.com/etairi/latred/blob/main/docs/performance.md).
 
@@ -66,7 +67,7 @@ latred is tested on Linux, macOS and Windows, with Rust 1.88 and later.
   [DPS25, Sec. 5.4]. Beyond that limit it returns an error.
 - The reduction itself runs in 64-bit, 128-bit or 256-bit integers: a basis whose reduction needs
   entries beyond 256 bits fails. The 256-bit reductions, which NTRU-like bases with 128-bit moduli
-  need, compute R-factors in fixed point and are slow: 110 s at dimension 256 with 4 threads.
+  need, compute R-factors in fixed point and are slow: 58 s at dimension 256 with 4 threads.
 - The final check of the LLL conditions rests on an estimate of the rounding errors, not on a
   proof. `latred verify` and FLINT check outputs independently: [docs/reduction.md](https://github.com/etairi/latred/blob/main/docs/reduction.md#limitations)
   gives the measurements.

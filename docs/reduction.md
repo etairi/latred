@@ -118,8 +118,14 @@ otherwise repeats itself with more:
    bases was reduced, and the other two only with $`2^{8}`$, in about 2,300 iterations each,
    against 330 to 1,050 iterations with 128-bit global steps.
 5. **Lifting.** A reduction that fails in all these attempts is repeated by lifting (see
-   [Entries of any size](#entries-of-any-size)), unless `Params::lift` is `Lift::Never`, and its
-   first error is returned if that fails too.
+   [Entries of any size](#entries-of-any-size)), unless `Params::lift` is `Lift::Never`.
+6. **A last attempt with the fixed-point fallbacks.** Where lifting fails too, a careful 128-bit
+   reduction runs once more with the fallbacks of the
+   [256-bit reductions](#256-bit-reductions): R-factors in fixed point, exact size reductions,
+   segments that stop at large coefficients, and a final check in fixed point. Where its entries
+   outgrow 128 bits, it continues in 256-bit integers. q-ary bases of dimension 1024 with 63- and
+   64-bit moduli are reduced this way, on which latred 0.3.1 failed at the final check. The
+   reduction's first error is returned if this attempt fails too.
 
 A reduction that succeeds in 64-bit integers takes none of these steps. On all 170 bases of S1
 and S2 it returned the same bases as 0.2.2, byte for byte, and on those of dimension 256 to 1024
@@ -218,7 +224,8 @@ with two changes:
   46-bit ones, and 997 s with the first pass's columns.
 
 The reduction of the full entries at the end of that pass continues in 256-bit integers where
-128-bit ones fail, with four more fallbacks that only these reductions use:
+128-bit ones fail, with four more fallbacks, which 128-bit reductions use only in their last
+attempt (see [Precision and integer width](#precision-and-integer-width)):
 
 1. **R-factors in fixed point.** Once the rank check fails in double precision, the R-factor
    comes from a Householder decomposition in fixed point on big integers, at the precision that
@@ -227,7 +234,9 @@ The reduction of the full entries at the end of that pass continues in 256-bit i
    errors above. The diagonal needs far less precision, so the estimate starts from a
    double-double decomposition, or from the precision of the previous iteration, and the
    precision rises until the estimate stops asking for more. The R-factor is then rounded to
-   doubles, as the double-double one is.
+   doubles, as the double-double one is. A basis is not decomposed twice in a row: a global step
+   whose transformation fails restores the R-factor it ran on, and the iteration after an exact
+   size reduction starts from the decomposition that ended it.
 2. **Exact size reductions.** Where Seysen's step fails, as when it needs coefficients beyond
    $`2^{120}`$ (the bound of its 128-bit transformation in these reductions, instead of
    $`2^{100}`$), the vectors are size-reduced on the fixed-point R-factor itself, with exact
@@ -444,11 +453,12 @@ attempt. A segment size given explicitly is used as it is.
 ## Limitations
 
 - **Double precision.** The R-factor and the global steps use doubles, with double-double only
-  where the fallbacks above use it, and fixed point only in 256-bit reductions, which bounds the
-  lattices latred can reduce. [DPS25, Sec. 5.4] maps this region for BLASter on q-ary lattices.
+  where the fallbacks above use it, and fixed point only in 256-bit reductions and the last
+  attempt of 128-bit ones, which bounds the lattices latred can reduce. [DPS25, Sec. 5.4] maps
+  this region for BLASter on q-ary lattices.
   Outside it, latred returns a `Precision` or `Overflow` error rather than a wrong result. The
-  segments compute in doubles throughout: in 256-bit reductions they stop at coefficients beyond
-  $`2^{53}`$ rather than fail, which costs iterations.
+  segments compute in doubles throughout: with the fixed-point fallbacks they stop at
+  coefficients beyond $`2^{53}`$ rather than fail, which costs iterations.
 - **The final check is not a proof.** Its estimate of the R-factor's rounding errors (see
   [Precision and integer width](#precision-and-integer-width)) can be far too small on
   size-reduced bases, which are badly conditioned [DPS25, Sec. 2.2]: for latred's output of
@@ -468,35 +478,51 @@ attempt. A segment size given explicitly is used as it is.
   in double-double, where it is decided as computed. `latred verify` and FLINT check the outputs
   independently.
 - **Integer width.** The reduction itself runs in 64-bit, 128-bit or 256-bit integers, the last
-  only in the second pass of the lifting. `reduce_big` takes entries of any size, but a basis
-  whose reduction needs entries beyond 256 bits fails. `reduce` returns 64-bit entries only.
+  only in the second pass of the lifting and in the last attempt. `reduce_big` takes entries of
+  any size, but a basis whose reduction needs entries beyond 256 bits fails. `reduce` returns
+  64-bit entries only.
 - **Speed of 256-bit reductions.** Their fixed-point decompositions cost far more than
   double-double ones: 20 to 25 times at 260 bits on bases of dimension 128 and 256, and the
   precision needed reached 540 to 790 bits in a reduction of dimension 256 with the first pass's
-  columns. NTRU-like bases of dimension 512 with 128-bit moduli were not reduced: with 4 threads,
-  two runs stopped at a limit of 6 hours, and one failed after 1.8 hours when its 256-bit
-  reduction failed too.
+  columns. Kernels of fixed width and fewer decompositions cut the time of these reductions by
+  42% and 47% in latred 0.3.2, on the NTRU-like bases of S4 with 128-bit moduli at dimensions 128
+  and 256. NTRU-like bases of dimension 512 with 128-bit moduli were not reduced: with 4 threads,
+  latred 0.3.2 failed after 1.0 to 4.7 hours when its 256-bit reduction failed too. Reusing the
+  R-factor that Seysen's step leaves, instead of decomposing the basis again, was twice as fast on
+  these bases of dimension 256 in a development version, but that R-factor is updated in double
+  precision, far below the precision these reductions need, and with it the q-ary bases of
+  dimension 1024 with 63- and 64-bit moduli failed again.
 - **Large coefficients.** A global step with a 128-bit transformation takes coefficients up to
   $`2^{100}`$ ($`2^{120}`$ in 256-bit reductions), but the entries of that transformation compose them, as
   $`\mathbf{W}_{12} = \mathbf{W}_{11} \mathbf{U}_{12}'`$ in Seysen's reduction [DPS25, Alg. 1], and
   can exceed 128 bits where two large coefficients meet, even when the vectors they produce are
-  short. Such a step fails with an `Overflow` error. Applying the reductions of the tree level by
-  level would avoid this, but has not been needed on the bases tried. More precision does not
+  short. Such a step fails with an `Overflow` error, and the fallbacks above take over: a chain
+  $`\mathbf{b}_i = B \mathbf{e}_{i-1} + \mathbf{e}_i`$ with $`B = 2^{70} + 3`$, whose reduction
+  needs coefficients of about $`2^{140}`$, is reduced since latred 0.3.1 (0.3.0 failed on it).
+  Applying the reductions of the tree level by level would avoid the overflow, but has not been
+  needed on the bases tried. The transformation of that chain, its inverse, has entries
+  $`B^{n-1}`$, so from dimension 5 on the chain is reduced only without it. More precision does not
   reduce the coefficients: in a development version that computes Seysen's step in double-double,
   they still reached $`2^{62.7}`$, $`2^{64.0}`$ and $`2^{65.1}`$ on the NTRU-like bases of
   dimension 512 with 62-bit moduli.
 - **Larger moduli in higher dimensions.** The segment reductions and Seysen's step compute in
   double precision even when the R-factor comes from a double-double QR decomposition. q-ary
-  bases of dimension 1024 were reduced up to 60-bit moduli. At 61 and 62 bits the iterations
-  stopped making progress. At 63 and 64 bits the reduction got to the final check, whose estimate
-  of the rounding errors of a double-double R-factor exceeded its tolerance of $`2^{-20}`$ of a
-  diagonal entry. A development version that computes Seysen's step in double-double got no
-  further: 61 bits still stalled, and 62 bits failed at the final check too. latred 0.2.1 reduced
-  them up to 31 bits. q-ary bases of dimension 2048 were reduced up to 54-bit moduli, the largest
-  tried, and by 0.2.1 up to 32 bits.
+  bases of dimension 1024 were reduced up to 60-bit moduli by latred 0.3.0. At 61 and 62 bits the
+  iterations stopped making progress. At 63 and 64 bits the reduction got to the final check,
+  whose estimate of the rounding errors of a double-double R-factor exceeded its tolerance of
+  $`2^{-20}`$ of a diagonal entry, and the last attempt of latred 0.3.2 reduces these. At 61 and
+  62 bits that attempt stops making progress too, after 331 and 347 iterations, so these bases
+  fail after 17 minutes with 8 threads instead of 7. In a development version that reused the
+  R-factor of Seysen's step (see above), the vectors grew beyond 128 bits in that attempt, and its
+  continuation in 256-bit integers stalled as well. A development version that computes Seysen's
+  step in double-double got no further: 61 bits still stalled, and 62 bits failed at the final
+  check too. latred 0.2.1 reduced them up to 31 bits. q-ary bases of dimension 2048 were reduced
+  up to 54-bit moduli, the largest tried, and by 0.2.1 up to 32 bits.
 - **Lifting.** A lifting step shortens the scaled columns by about $`k/2 - \lg n`$ bits for a width
   of $`k`$ bits, so it gains less as the dimension grows. Scrambled bases of dimension 256 with
-  128-bit entries needed the fallbacks described above, and larger ones have not been tried.
+  128-bit entries needed the fallbacks described above. One of dimension 512 (`latticegen u 512
+  16` scrambled to 128-bit entries) was reduced in 9.3 s with 4 threads, as by latred 0.3.0, and
+  larger ones have not been tried.
   q-ary bases with moduli of up to 120 bits are not lifted (see [Issues found](#issues-found)).
   Larger moduli are, which failed from dimension 512 on when tried on q-ary bases with 42- to
   62-bit moduli. With the second pass, the bases of `latred gen qary` with 127-bit moduli were

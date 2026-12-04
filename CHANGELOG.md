@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **A last attempt with the fixed-point fallbacks.** Where every other attempt, lifting included,
+  fails, a careful 128-bit reduction runs once more with the fallbacks of the 256-bit reductions
+  (R-factors in fixed point, exact size reductions, segments that stop at large coefficients, a
+  final check in fixed point), and continues in 256-bit integers where its entries outgrow 128
+  bits. q-ary bases of dimension 1024 with 63- and 64-bit moduli are reduced this way (1145 s
+  and 1080 s with 8 threads, FLINT certified), on which 0.3.1 failed at the final check.
+- **Faster 256-bit reductions.** The fixed-point Householder decompositions use limb kernels of
+  fixed width, with the same results, and the reduction no longer decomposes a basis it has just
+  decomposed: after a global step whose transformation fails, and after an exact size reduction.
+  On the NTRU-like bases of S4 with 128-bit moduli, with 4 threads: 5.3 s at dimension 128
+  (0.3.1: 9.1 s) and 58 s at dimension 256 (0.3.1: 110 s). A second decomposition may start at
+  another precision, so the outputs can differ from those of 0.3.1: one of these six did, and
+  FLINT certified all six. Bases of dimension 512 are still not reduced.
+- On all 170 bases of S1 and S2, the 990 of S3, the 96 of S3X that 0.3.0 reduced and the 99 of S4
+  other than the NTRU-like ones with 128-bit moduli, the outputs are those of 0.3.0, byte for
+  byte.
+
 ## 0.3.1 (2026-12-03)
 
 latred now reduces NTRU-like bases with 128-bit moduli and q-ary bases with moduli beyond 120
