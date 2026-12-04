@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 (2026-12-04)
+
+latred now reduces q-ary bases of dimension 1024 with 63- and 64-bit moduli, with a last attempt
+that has the fixed-point fallbacks of the 256-bit reductions, and its 256-bit reductions are
+faster.
 
 - **A last attempt with the fixed-point fallbacks.** Where every other attempt, lifting included,
   fails, a careful 128-bit reduction runs once more with the fallbacks of the 256-bit reductions
