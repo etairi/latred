@@ -83,6 +83,7 @@ mod local;
 mod propagate;
 mod qary;
 mod qr;
+mod solve;
 
 use std::time::{Duration, Instant};
 

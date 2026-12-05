@@ -501,7 +501,12 @@ attempt. A segment size given explicitly is used as it is.
   needs coefficients of about $`2^{140}`$, is reduced since latred 0.3.1 (0.3.0 failed on it).
   Applying the reductions of the tree level by level would avoid the overflow, but has not been
   needed on the bases tried. The transformation of that chain, its inverse, has entries
-  $`B^{n-1}`$, so from dimension 5 on the chain is reduced only without it. More precision does not
+  $`B^{n-1}`$, beyond the 256-bit integers of the reduction from dimension 5 on. Where a reduction
+  after the lifting (see [Entries of any size](#entries-of-any-size)) would need a transformation
+  wider than its integers like this, it reduces the basis without one and solves for the
+  transformation afterwards, exactly and modulo primes, so the chain is reduced with its
+  transformation from dimension 5 on as well, which latred 0.3.2 could do only without one. More
+  precision does not
   reduce the coefficients: in a development version that computes Seysen's step in double-double,
   they still reached $`2^{62.7}`$, $`2^{64.0}`$ and $`2^{65.1}`$ on the NTRU-like bases of
   dimension 512 with 62-bit moduli.

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Exact transformations beyond the reduction's integers.** When the lifting of `reduce_big`
+  ends in a reduction whose transformation would not fit in its 128-bit or 256-bit integers, even
+  though the basis does, the reduction now runs without the transformation and solves for it
+  afterwards, exactly and modulo primes. A chain `b_i = B e_(i-1) + e_i` with `B = 2^70 + 3`, whose
+  inverse has entries `B^(n-1)`, is now reduced with its transformation from dimension 5 on as
+  well, which 0.3.2 could do only without one. Requesting the transformation of a 256-bit
+  reduction is also faster, since the reduction no longer carries it through the iterations: on
+  the NTRU-like bases of S4 with 128-bit moduli at dimension 256, 55 s with 4 threads instead of
+  58 s. On the bases of S4 the outputs, the transformations included, are those of 0.3.2, byte for
+  byte.
+
 ## 0.3.2 (2026-12-04)
 
 latred now reduces q-ary bases of dimension 1024 with 63- and 64-bit moduli, with a last attempt

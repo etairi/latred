@@ -267,12 +267,13 @@ fn qary_bases_with_moduli_beyond_120_bits() {
 /// A chain b_i = B e_(i-1) + e_i with B = 2^70 + 3, a basis of Z^n whose reduction needs
 /// coefficients of about 2^140 where two large ones meet, beyond the 128-bit transformations of
 /// Seysen's reduction. 0.3.0 failed on it at the first rank check. Its transformation, the
-/// inverse of the chain, has entries B^(n-1): up to n = 4 they fit in the 256-bit integers of the
-/// reduction, beyond that the basis is reduced without it.
+/// inverse of the chain, has entries B^(n-1), beyond the 256-bit integers of the reduction from
+/// n = 5 on: the reduction after the lifting solves for it instead (0.3.2 reduced the chain only
+/// without it from n = 5 on).
 #[test]
 fn chained_large_coefficients() {
     let big: BigInt = (BigInt::from(1) << 70u32) + 3;
-    for (n, transform) in [(4, true), (6, false)] {
+    for (n, transform) in [(4, true), (6, true), (8, true), (6, false)] {
         let mut b = BigMatrix::zeros(n, n);
         for i in 0..n {
             b.set(i, i, BigInt::from(1));

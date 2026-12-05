@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use super::reduce;
 use super::{
     InputOrder, Iteration, Lift, Params, Raw, Reduction, Timings, check_params, in_pool,
-    reduce_ordered, reduce_ordered_with, reduce_wide, reduce_wide_with,
+    reduce_ordered, reduce_ordered_with, reduce_wide, reduce_wide_with, solve,
 };
 use crate::i256::I256;
 use crate::intmul::{self, Int, mul_big};
@@ -509,6 +509,12 @@ fn finish(
 }
 
 /// The reduction of a basis that the lifting steps stopped shortening, in 128-bit integers.
+///
+/// The 256-bit reduction does not carry its transformation: the entries of that transformation
+/// can exceed 256 bits where those of the basis do not, as for a chain
+/// $`\mathbf{b}_i = B \mathbf{e}_{i-1} + \mathbf{e}_i`$, whose transformation has entries
+/// $`B^{n-1}`$. It is solved for afterwards, exactly (see [`solve::transform_between`]). The
+/// 128-bit reduction carries it, as before.
 #[allow(clippy::too_many_arguments)]
 fn finish_wide(
     basis: Vec<BigInt>,
@@ -537,18 +543,25 @@ fn finish_wide(
              {width} bits"
         ))
     };
+    // The 128-bit reduction carries the transformation, as before. The 256-bit one runs without
+    // it, and it is solved for afterwards.
+    let mut inner = params.clone();
+    inner.transform = false;
     let first = narrow128.map(|e| reduce_wide(e, n, d, params, on_iteration));
-    let raw = match first {
+    let (mut raw, solved) = match first {
         Some(Err(Error::Overflow(_) | Error::Precision(_))) | None if wider => {
             let entries = basis
                 .iter()
                 .map(I256::from_big)
                 .collect::<Option<Vec<I256>>>()
                 .ok_or_else(|| too_wide(&basis, 256))?;
-            widen(reduce_wide(entries, n, d, params, on_iteration)?)
+            (
+                widen(reduce_wide(entries, n, d, &inner, on_iteration)?),
+                true,
+            )
         }
         None => return Err(too_wide(&basis, 128)),
-        Some(res) => widen(res?),
+        Some(res) => (widen(res?), false),
     };
     sums.iterations += raw.iterations;
     sums.wide = true;
@@ -556,15 +569,12 @@ fn finish_wide(
     let t = Instant::now();
     let big = |v: Vec<BigInt>| v;
     let transform = if params.transform {
-        let narrow: Option<Vec<i64>> = raw.transform.iter().map(ToPrimitive::to_i64).collect();
-        let u = match narrow {
-            Some(u) => mul_big(&u, &total, n, n, n)?,
-            None => {
-                let u = BigMatrix::from_vec(n, n, big(raw.transform))?;
-                u.mul(&BigMatrix::from_vec(n, n, total)?)?.into_vec()
-            }
+        let u = if solved {
+            solve::transform_between(&basis, &raw.basis, n, d)?
+        } else {
+            std::mem::take(&mut raw.transform)
         };
-        BigMatrix::from_vec(n, n, u)?
+        BigMatrix::from_vec(n, n, solve::mul_exact(&u, &total, n, n, n))?
     } else {
         BigMatrix::zeros(0, 0)
     };
