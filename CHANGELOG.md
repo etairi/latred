@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.3.3 (2026-12-05)
+
+latred now solves for the transformation of a reduction after the lifting where it would not fit
+in the reduction's integers, and requesting the transformation of a 256-bit reduction is faster.
 
 - **Exact transformations beyond the reduction's integers.** When the lifting of `reduce_big`
   ends in a reduction whose transformation would not fit in its 128-bit or 256-bit integers, even
